@@ -569,6 +569,47 @@ bool llama_memory_hybrid_idx_context::apply() {
     return res;
 }
 
+std::shared_ptr<void> llama_memory_hybrid_idx::kpool_layout_copy() const {
+    return kpool_lay ? std::shared_ptr<void>(std::make_shared<kpool_layout>(*kpool_lay)) : nullptr;
+}
+
+void llama_memory_hybrid_idx::kpool_layout_restore(const std::shared_ptr<void> & lay) {
+    if (lay) {
+        if (!kpool_lay) {
+            kpool_lay = std::make_unique<kpool_layout>();
+        }
+        *kpool_lay = *static_cast<const kpool_layout *>(lay.get());
+    }
+}
+
+bool llama_memory_hybrid_idx_context::lm_save(size_t i) {
+    if (i != i_cur || !llama_memory_hybrid_context::lm_save(i) || (ctx_idx && !ctx_idx->lm_save(i))) {
+        return false;
+    }
+    if (lm_kst.size() <= i) {
+        lm_kst.resize(i + 1);
+        lm_klay.resize(i + 1);
+    }
+    if (kpool_track() && kpool_st != nullptr && i_kpool == i_cur) {   // (the support probe runs before the first apply)
+        lm_kst[i]  = std::make_unique<kpool_state>(*kpool_st);
+        lm_klay[i] = mem->kpool_layout_copy();
+    }
+    return true;
+}
+
+bool llama_memory_hybrid_idx_context::lm_select(size_t i) {
+    if (!llama_memory_hybrid_context::lm_select(i) || (ctx_idx && !ctx_idx->lm_select(i))) {
+        return false;
+    }
+    i_cur = i;
+    if (kpool_track() && i < lm_kst.size() && lm_kst[i]) {
+        *kpool_st = *lm_kst[i];
+        mem->kpool_layout_restore(lm_klay[i]);
+        i_kpool = i;
+    }
+    return true;
+}
+
 bool llama_memory_hybrid_idx_context::kpool_track() const {
     // Derived from mem instead of being cached.
     return mem != nullptr && mem->get_mem_idx() != nullptr && mem->get_kpool() > 0 && !ns_ubatch.empty();

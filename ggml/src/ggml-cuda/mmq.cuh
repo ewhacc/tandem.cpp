@@ -1564,7 +1564,12 @@ static void launch_mul_mat_q(ggml_backend_cuda_context & ctx, const mmq_args & a
     GGML_ASSERT(ntiles_dst * blocks_per_ne00_fd.z < (1 << 30)); // Assert that variable kbc will not overflow.
 
     const int nwork = ntiles_dst * k_chunks; // Maximum number of CUDA blocks that can do useful work.
-    int nblocks_stream_k = GGML_CUDA_CC_IS_NVIDIA(cc) && tiles_efficiency_percent >= 90 ? ntiles_dst : std::min(stream_k_blocks, nwork);
+    // llama-moe: GGML_CUDA_MMQ_ID_PERSIST=1: expert matmuls (MUL_MAT_ID) always run persistent stream-k blocks (one per SM) that
+    // loop over the tiles, instead of one block per tile: the grid covers every expert x the whole ubatch's token tiles (81920
+    // blocks for ~80 tokens per expert in a 4096-token prefill), and at one block per SM each empty block still takes a slot
+    static const bool id_persist = getenv("GGML_CUDA_MMQ_ID_PERSIST") && atoi(getenv("GGML_CUDA_MMQ_ID_PERSIST")) != 0;
+    const bool persist = id_persist && args.ids_dst != nullptr;
+    int nblocks_stream_k = !persist && GGML_CUDA_CC_IS_NVIDIA(cc) && tiles_efficiency_percent >= 90 ? ntiles_dst : std::min(stream_k_blocks, nwork);
     if (multi_block_cu && ntiles_dst < nsm) {
         // Use a 512-thread budget per CU when the tiles do not fill the device.
         nblocks_stream_k = std::min(nwork, nsm * std::max(1, 512 / config.nthreads));

@@ -317,6 +317,15 @@ static void top_k_argsort_cuda(
     }
 }
 
+// llama-moe: k == ncols keeps every column, and the CUDA top-k is unordered (DeviceTopK does not sort), so the indices
+// 0..ncols-1 are a valid answer: the qwen4exp QSA indexer asks for all of its pools while the context is shorter than
+// indexer_top_k cells, which DeviceTopK answered in ~6-8 us per attention layer. GGML_CUDA_TOP_K_ALL=0: off.
+static __global__ void top_k_all_iota(int * dst, const int64_t ncols, const int64_t n) {
+    for (int64_t i = (int64_t) blockIdx.x*blockDim.x + threadIdx.x; i < n; i += (int64_t) gridDim.x*blockDim.x) {
+        dst[i] = (int) (i % ncols);
+    }
+}
+
 void ggml_cuda_op_top_k(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const ggml_tensor * src0   = dst->src[0];
     const float *       src0_d = (const float *) src0->data;
@@ -332,6 +341,14 @@ void ggml_cuda_op_top_k(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const int64_t    nrows = ggml_nrows(src0);
     const int64_t    k     = dst->ne[0];
     ggml_cuda_pool & pool  = ctx.pool();
+
+    static const bool all_fast = !getenv("GGML_CUDA_TOP_K_ALL") || atoi(getenv("GGML_CUDA_TOP_K_ALL")) != 0;
+    if (all_fast && k == ncols && ggml_is_contiguous(dst)) {
+        const int64_t n = k*nrows;
+        top_k_all_iota<<<(int) std::min<int64_t>((n + 255)/256, 1024), 256, 0, stream>>>(dst_d, ncols, n);
+        return;
+    }
+
 
     const int device = ggml_cuda_get_device();
 

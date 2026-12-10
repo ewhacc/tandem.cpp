@@ -286,7 +286,20 @@ static void llama_tensor_dequantize_impl(ggml_type type,
 
 // do we allow this tensor to be quantized?
 static bool tensor_allows_quantization(const llama_model_quantize_params * params, llm_arch arch, const ggml_tensor * tensor) {
-    if (params->only_copy) { return false; }
+    // trivial checks first -- no string ops needed
+    if (params->only_copy) {
+        // COPY with --tensor-type: requantize only the tensors an override names, copy everything else
+        if (params->tt_overrides == nullptr) {
+            return false;
+        }
+        const std::string name = ggml_get_name(tensor);
+        for (const auto * p = params->tt_overrides; p->pattern != nullptr; p++) {
+            if (std::regex_search(name, std::regex(p->pattern))) {
+                return true;
+            }
+        }
+        return false;
+    }
 
     // quantize only 2D+ tensors (matrices, experts, conv kernels)
     if (ggml_n_dims(tensor) < 2) { return false; }
@@ -791,6 +804,13 @@ static ggml_type llama_tensor_get_type(quantize_state_impl & qs,
 ) {
     if (params->target_bpw != -1.0f || params->target_size != -1) { return tensor->type; }
     if (!tensor_allows_quantization(params, qs.model.arch, tensor)) { return tensor->type; }
+    if (params->only_copy) { // COPY with --tensor-type: the override's type, nothing else
+        const ggml_type qtype = tensor_type_override_for(qs, tensor->name);
+        if (qtype == GGML_TYPE_COUNT) { return tensor->type; }
+        LLAMA_LOG_WARN("%s: %-36s - applying manual override: %s -> %s\n",
+                       __func__, tensor->name, ggml_type_name(tensor->type), ggml_type_name(qtype));
+        return tensor_type_fallback(qs, tensor, qtype);
+    }
     if (params->token_embedding_type < GGML_TYPE_COUNT && tm.category == TENSOR_CATEGORY_TOKEN_EMBD) {
         // per_layer_token_embd follows --token-embedding-type by default, but it is a large
         // separate table, so let an explicit --tensor-type name it

@@ -638,6 +638,62 @@ FILE * ggml_fopen(const char * fname, const char * mode) {
 
 }
 
+// VQ2 codebook and reference decoder (block_vq2 in ggml-common.h)
+static float vq2_table[512*8];
+static int   vq2_table_ver = 0;
+
+static int16_t vq2_table_i16[512*8];
+static bool    vq2_table_i16_ok = false;
+
+void ggml_vq2_set_table(const float * tab) {
+    memcpy(vq2_table, tab, sizeof(vq2_table));
+    bool ok = true;
+    for (int i = 0; i < 512*8; ++i) {
+        const double v = (double) tab[i]*512.0;
+        ok = ok && fabs(v) <= 32767.0 && v == (double) (int) v;
+        vq2_table_i16[i] = ok ? (int16_t) v : 0;
+    }
+    vq2_table_i16_ok = ok;
+    vq2_table_ver++;
+}
+
+const int16_t * ggml_vq2_table_i16(void) {
+    return vq2_table_ver && vq2_table_i16_ok ? vq2_table_i16 : NULL;
+}
+
+const float * ggml_vq2_table(void) {
+    return vq2_table_ver ? vq2_table : NULL;
+}
+
+int ggml_vq2_table_version(void) {
+    return vq2_table_ver;
+}
+
+static void dequantize_row_vq2(const block_vq2 * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k) {
+    GGML_ASSERT(k % QK_K == 0);
+    GGML_ASSERT(vq2_table_ver && "VQ2 tensor used before ggml_vq2_set_table");
+    for (int64_t ib = 0; ib < k/QK_K; ++ib) {
+        const block_vq2 * b = x + ib;
+        for (int c = 0; c < 8; ++c) {
+            const int   e  = b->T - ((b->j >> (2*c)) & 3);   // half-octaves
+            const float sc = (float) ldexp((e & 1) ? 1.4142135623730951 : 1.0, (e - (e & 1))/2);
+            for (int g = 4*c; g < 4*c + 4; ++g) {
+                const int     code = b->qs[g];
+                const float * cb   = vq2_table + 8*(code >> 7);
+                const int     s    = code & 0x7F;
+                int           par  = s ^ (s >> 4);
+                par ^= par >> 2;
+                par ^= par >> 1;
+                const int     sg   = s | ((par & 1) << 7);
+                for (int i = 0; i < 8; ++i) {
+                    y[8*g + i] = ((sg >> i) & 1 ? -cb[i] : cb[i]) * sc;
+                }
+            }
+        }
+        y += QK_K;
+    }
+}
+
 static const struct ggml_type_traits type_traits[GGML_TYPE_COUNT] = {
     [GGML_TYPE_I8] = {
         .type_name                = "i8",
@@ -698,6 +754,14 @@ static const struct ggml_type_traits type_traits[GGML_TYPE_COUNT] = {
         .is_quantized             = true,
         .to_float                 = (ggml_to_float_t) dequantize_row_q2_0,
         .from_float_ref           = (ggml_from_float_t) quantize_row_q2_0_ref,
+    },
+    [GGML_TYPE_VQ2] = {
+        .type_name                = "vq2",
+        .blck_size                = QK_K,
+        .type_size                = sizeof(block_vq2),
+        .is_quantized             = true,
+        .to_float                 = (ggml_to_float_t) dequantize_row_vq2,
+        .from_float_ref           = NULL,
     },
     [GGML_TYPE_Q4_0] = {
         .type_name                = "q4_0",
@@ -1118,9 +1182,13 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
     "SLEEP",
 
     "SIGMOID_BACK",
+
+    "HOST_ADD",
+    "MOE_DOORBELL",
+    "GET_ROWS_HOST",
 };
 
-static_assert(GGML_OP_COUNT == 101, "GGML_OP_COUNT != 101");
+static_assert(GGML_OP_COUNT == 104, "GGML_OP_COUNT != 104");
 
 static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "none",
@@ -1235,9 +1303,13 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "sleep(x)",
 
     "sigmoid_back(x)",
+
+    "host_add(x)",
+    "moe_doorbell(ids)",
+    "get_rows_host(x)",
 };
 
-static_assert(GGML_OP_COUNT == 101, "GGML_OP_COUNT != 101");
+static_assert(GGML_OP_COUNT == 104, "GGML_OP_COUNT != 104");
 
 static_assert(GGML_OP_POOL_COUNT == 2, "GGML_OP_POOL_COUNT != 2");
 
@@ -6475,6 +6547,81 @@ struct ggml_tensor * ggml_opt_step_adamw(
 
 // opt_step_sgd
 
+struct ggml_tensor * ggml_host_add(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * a,
+        const float         * data,
+        uint32_t            * flag) {
+    GGML_ASSERT(a->type == GGML_TYPE_F32 && ggml_is_contiguous(a));
+
+    struct ggml_tensor * result = ggml_dup_tensor(ctx, a);
+
+    const uint64_t params[2] = { (uint64_t) (uintptr_t) data, (uint64_t) (uintptr_t) flag };
+    ggml_set_op_params(result, params, sizeof(params));
+
+    result->op     = GGML_OP_HOST_ADD;
+    result->src[0] = a;
+
+    return result;
+}
+
+struct ggml_tensor * ggml_moe_doorbell(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * ids,
+        struct ggml_tensor  * x,
+        struct ggml_tensor  * w,
+        struct ggml_tensor  * pred,
+        struct ggml_moe_db  * db,
+        int                   n_used) {
+    GGML_ASSERT(ids->type == GGML_TYPE_I32 && ggml_is_contiguous(ids));
+    GGML_ASSERT(pred == NULL || (pred->type == GGML_TYPE_I32 && ggml_is_contiguous(pred) && db->pad[1] != 0));
+    GGML_ASSERT((x == NULL) == (w == NULL));
+    GGML_ASSERT(x == NULL || (x->type == GGML_TYPE_F32 && w->type == GGML_TYPE_F32 && ggml_is_contiguous(x) && ggml_is_contiguous(w)));
+    GGML_ASSERT(n_used > 0 && ggml_nelements(ids) % n_used == 0);
+
+    struct ggml_tensor * result = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, ggml_nelements(ids) + GGML_MOE_DB_SCRATCH(db->max_fill, db->pad[0]));
+
+    const uint64_t p = (uint64_t) (uintptr_t) db;
+    int32_t params[4];
+    memcpy(params, &p, sizeof(p));
+    params[2] = n_used;
+    params[3] = 0; // the late pass's join sets 1
+    ggml_set_op_params(result, params, sizeof(params));
+
+    result->op     = GGML_OP_MOE_DOORBELL;
+    result->src[0] = ids;
+    result->src[1] = x;
+    result->src[2] = w;
+    result->src[3] = pred;
+
+    return result;
+}
+
+struct ggml_tensor * ggml_get_rows_host(
+        struct ggml_context * ctx,
+        const struct ggml_tensor * w,
+        struct ggml_tensor  * ids) {
+    GGML_ASSERT(ids->type == GGML_TYPE_I32 && ggml_is_contiguous(ids) && ggml_is_matrix(w));
+
+    struct ggml_tensor * result = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, w->ne[0], ggml_nelements(ids));
+
+    int32_t params[8];
+    const uint64_t p   = (uint64_t) (uintptr_t) w->data;
+    const uint64_t nb1 = (uint64_t) w->nb[1];
+    const uint64_t ne0 = (uint64_t) w->ne[0];
+    memcpy(params + 0, &p,   sizeof(p));
+    memcpy(params + 2, &nb1, sizeof(nb1));
+    memcpy(params + 4, &ne0, sizeof(ne0));
+    params[6] = (int32_t) w->type;
+    params[7] = 0;
+    ggml_set_op_params(result, params, sizeof(params));
+
+    result->op     = GGML_OP_GET_ROWS_HOST;
+    result->src[0] = ids;
+
+    return result;
+}
+
 struct ggml_tensor * ggml_opt_step_sgd(
         struct ggml_context * ctx,
         struct ggml_tensor  * a,
@@ -6786,6 +6933,55 @@ struct ggml_tensor * ggml_dsv4_hc_pre_gated(
     return ggml_dsv4_hc_pre_impl(ctx, x, gate, scale, true);
 }
 
+struct ggml_tensor * ggml_dsv4_hc_read(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * x,
+        struct ggml_tensor  * w_norm,
+        struct ggml_tensor  * w_down,
+        struct ggml_tensor  * w_up,
+        struct ggml_tensor  * w_inject,
+        float                 eps,
+        float                 fold,
+        float                 fold_inject) {
+    const int64_t n_embd = x->ne[0], hc = x->ne[1], n_tokens = x->ne[2];
+    GGML_ASSERT(x->type == GGML_TYPE_F32 && ggml_is_contiguous(x) && x->ne[3] == 1);
+    GGML_ASSERT(w_norm->type == GGML_TYPE_F32 && ggml_nelements(w_norm) == n_embd*hc);
+    GGML_ASSERT(w_down->type == GGML_TYPE_BF16 && w_down->ne[0] == n_embd*hc);
+    GGML_ASSERT(w_up->type == GGML_TYPE_BF16 && w_up->ne[1] == n_embd*hc);
+    GGML_ASSERT(w_inject == NULL || (w_inject->type == GGML_TYPE_BF16 && w_inject->ne[0] == n_embd*hc && w_inject->ne[1] == hc));
+    struct ggml_tensor * result = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, (n_embd + hc)*n_tokens);
+    ggml_set_op_params_f32(result, 0, 1.0f);
+    ggml_set_op_params_i32(result, 1, 2);   // mode 2: the fused read
+    ggml_set_op_params_f32(result, 2, eps);
+    ggml_set_op_params_f32(result, 3, fold);
+    ggml_set_op_params_i32(result, 4, (int32_t) w_up->ne[0]);   // n_lo
+    ggml_set_op_params_f32(result, 5, fold_inject);
+    result->op     = GGML_OP_DSV4_HC_PRE;
+    result->src[0] = x;
+    result->src[1] = w_norm;
+    result->src[2] = w_down;
+    result->src[3] = w_up;
+    result->src[4] = w_inject;
+    return result;
+}
+
+struct ggml_tensor * ggml_dsv4_hc_pre_affine(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * x,
+        struct ggml_tensor  * mix,
+        struct ggml_tensor  * scale,
+        struct ggml_tensor  * base,
+        float                 eps) {
+    GGML_ASSERT(scale->type == GGML_TYPE_F32 && base->type == GGML_TYPE_F32);
+    GGML_ASSERT(ggml_nelements(scale) >= 1 && base->ne[0] == x->ne[1]);
+    struct ggml_tensor * result = ggml_dsv4_hc_pre_impl(ctx, x, mix, 1.0f, false);
+    ggml_set_op_params_i32(result, 2, 1);
+    ggml_set_op_params_f32(result, 3, eps);
+    result->src[2] = scale;
+    result->src[3] = base;
+    return result;
+}
+
 // ggml_dsv4_hc_post
 
 struct ggml_tensor * ggml_dsv4_hc_post(
@@ -6873,6 +7069,50 @@ struct ggml_tensor * ggml_top_k_mask(
     result->src[3] = blocks;
     result->src[4] = extra;
 
+    return result;
+}
+
+struct ggml_tensor * ggml_dsv4_hc_post_affine(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * x,
+        struct ggml_tensor  * residual,
+        struct ggml_tensor  * post,
+        struct ggml_tensor  * comb,
+        struct ggml_tensor  * scale,
+        struct ggml_tensor  * base,
+        float                 scale_out) {
+    GGML_ASSERT(scale->type == GGML_TYPE_F32 && base->type == GGML_TYPE_F32);
+    GGML_ASSERT(ggml_nelements(scale) >= 1 && base->ne[0] == residual->ne[1]);
+    struct ggml_tensor * result = ggml_dsv4_hc_post(ctx, x, residual, post, comb);
+    ggml_set_op_params_i32(result, 0, 2);
+    ggml_set_op_params_f32(result, 2, scale_out);
+    result->src[6] = scale;
+    result->src[7] = base;
+    return result;
+}
+
+struct ggml_tensor * ggml_dsv4_hc_post_sig(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * x,
+        struct ggml_tensor  * residual,
+        struct ggml_tensor  * post,
+        struct ggml_tensor  * comb,
+        float                 scale_in,
+        float                 scale_out,
+        struct ggml_tensor  * add,
+        struct ggml_tensor  * add_gate) {
+    struct ggml_tensor * result = ggml_dsv4_hc_post(ctx, x, residual, post, comb);
+    ggml_set_op_params_i32(result, 0, 1);
+    ggml_set_op_params_f32(result, 1, scale_in);
+    ggml_set_op_params_f32(result, 2, scale_out);
+    if (add) {
+        GGML_ASSERT(add_gate != NULL);
+        GGML_ASSERT(add->type == GGML_TYPE_F32 && add_gate->type == GGML_TYPE_F32);
+        GGML_ASSERT(add->ne[0] == x->ne[0] && add->ne[1] == x->ne[1]);
+        GGML_ASSERT(add_gate->ne[0] == 1 && add_gate->ne[1] == x->ne[1]);
+        result->src[4] = add;
+        result->src[5] = add_gate;
+    }
     return result;
 }
 

@@ -236,8 +236,16 @@ public:
     // token history of the raw (window) cells, for host-side n-gram hashing (deepseek41 Engram)
     void get_prev_tokens(const llama_ubatch & ubatch, uint32_t n, std::vector<llama_token> & res) const;
 
+    // layer-major: the window ring is reused by every prompt ubatch, so its cells (the masks' and get_prev_tokens' source) and
+    // n_kv are kept per ubatch
+    bool lm_save(size_t i) override;
+    bool lm_select(size_t i) override;
+
 private:
     size_t i_next = 0;
+
+    std::vector<llama_kv_cells_vec> lm_cells;
+    std::vector<uint32_t>           lm_n_kv;
 
     llama_kv_cache * kv_swa = nullptr;
 
@@ -268,6 +276,7 @@ public:
             std::vector<llama_ubatch> ubatches);
 
     bool next();
+    void lm_select(size_t i) { i_cur = i; }
 
     uint32_t get_n_kv() const;
 
@@ -368,6 +377,10 @@ public:
 
     bool next()  override;
     bool apply() override;
+
+    // layer-major: the plans are per ubatch already; the raw window cells are saved / restored per ubatch
+    bool lm_save(size_t i) override;
+    bool lm_select(size_t i) override;
 
     llama_memory_status  get_status() const override;
     const llama_ubatch & get_ubatch() const override;

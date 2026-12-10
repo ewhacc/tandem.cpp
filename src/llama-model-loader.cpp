@@ -589,6 +589,10 @@ llama_model_loader::llama_model_loader(
         // so we build a unified tensors index for weights.
         for (ggml_tensor * cur = ggml_get_first_tensor(ctx); cur; cur = ggml_get_next_tensor(ctx, cur)) {
             std::string tensor_name = std::string(cur->name);
+            // tandem.cpp: a tensor superseded by one in a later shard keeps its place under this prefix (bench/vq2_nonexp.py)
+            if (tensor_name.rfind("tandem.unused.", 0) == 0) {
+                continue;
+            }
             // make sure there is no duplicated tensor names
             if (weights_map.find(tensor_name) != weights_map.end()) {
                 throw std::runtime_error(format("invalid model: tensor '%s' is duplicated", ggml_get_name(cur)));
@@ -721,6 +725,10 @@ llama_model_loader::llama_model_loader(
             const uint16_t file_idx = files.size() - 1;
             for (ggml_tensor * cur = ggml_get_first_tensor(ctx); cur; cur = ggml_get_next_tensor(ctx, cur)) {
                 const std::string tensor_name = cur->name;
+                // tandem.cpp: a tensor superseded by one in a later shard keeps its place under this prefix (bench/vq2_nonexp.py)
+                if (tensor_name.rfind("tandem.unused.", 0) == 0) {
+                    continue;
+                }
                 auto it = weights_map.find(tensor_name);
                 if (it != weights_map.end()) {
                     // only override tensors of the model, not of another extra shard
@@ -788,6 +796,10 @@ llama_model_loader::llama_model_loader(
         // Save tensors data offset info of the main file.
         for (ggml_tensor * cur = ggml_get_first_tensor(ctx); cur; cur = ggml_get_next_tensor(ctx, cur)) {
             std::string tensor_name = std::string(cur->name);
+            // tandem.cpp: a tensor superseded by one in a later shard keeps its place under this prefix (bench/vq2_nonexp.py)
+            if (tensor_name.rfind("tandem.unused.", 0) == 0) {
+                continue;
+            }
             // make sure there is no duplicated tensor names
             if (weights_map.find(tensor_name) != weights_map.end()) {
                 throw std::runtime_error(format("invalid model: tensor '%s' is duplicated", ggml_get_name(cur)));

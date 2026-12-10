@@ -24,6 +24,7 @@ struct llama_prec_policy;
 struct llama_hadamard;
 
 class llama_moe_cache;
+class llama_moe_chunks;
 struct llama_weight_scales;
 
 struct llama_memory_context_i;
@@ -167,6 +168,12 @@ public:
     ggml_tensor * embd   = nullptr; // F32 [n_embd, n_batch]
     ggml_tensor * h      = nullptr; // F32 [n_embd_state, n_batch], the host input or the rows gathered with h_rows
     ggml_tensor * h_rows = nullptr; // I32 [n_batch], rows of the h_nextn device buffer of ctx_state_src, nullptr on the host path
+
+    // LLAMA_MTP_CHAIN (1-token graphs only): the graph reads these instead of tokens/h; set_input mirrors the host
+    // inputs into them unless a chain is active (then the previous step wrote them on the device)
+    ggml_tensor * chain_tok    = nullptr;
+    ggml_tensor * chain_h      = nullptr;
+    const bool  * chain_active = nullptr;
 
     const int64_t n_embd       = 0;
     const int64_t n_embd_state = 0;
@@ -874,6 +881,26 @@ using llm_graph_cb = std::function<void(const llama_ubatch & ubatch, ggml_tensor
 
 class llm_graph_result;
 
+// layer-major prompt processing (LLAMA_LAYER_MAJOR, plans/layer-major-prefill.md): the values one ubatch carries from a layer
+// window's graph to the next window's graph (residual streams, the latest top-k, ...), as host copies
+struct llm_graph_carry {
+    struct item {
+        ggml_type type = GGML_TYPE_F32;
+        int64_t   ne[4] = { 1, 1, 1, 1 };
+        uint8_t * data = nullptr;               // pinned host memory (buf) when the device offers it, else vec
+        size_t    size = 0;
+        ggml_backend_buffer_t buf = nullptr;
+        std::vector<uint8_t>  vec;
+
+        item() = default;
+        item(const item &) = delete;
+        item & operator=(const item &) = delete;
+        ~item() { if (buf) { ggml_backend_buffer_free(buf); } }
+    };
+    std::map<std::string, item>    items;   // tensors: outputs of the previous window, inputs of the next
+    std::map<std::string, int64_t> scalars; // build-time values
+};
+
 struct llm_graph_params {
     const llama_model * model = nullptr;
 
@@ -891,6 +918,7 @@ struct llm_graph_params {
     const llama_memory_context_i * mctx;
     const llama_cross            * cross;
     const llama_moe_cache        * moe_cache;
+    const llama_moe_chunks       * moe_chunks = nullptr;
 
     ggml_tensor * layer_inp_dev = nullptr; // own layer input device buffer (write)
     ggml_tensor * layer_inp_src = nullptr; // ctx_other's layer input device buffer (read)
@@ -920,6 +948,12 @@ struct llm_graph_params {
     llm_graph_cb cb;
 
     llm_graph_result * res;
+
+    // layer-major prompt processing: build only layers [il0, il1) (il1 < 0: to the end), the inputs / outputs of the window
+    // through carry (null: the whole model, as always)
+    int32_t           il0   = 0;
+    int32_t           il1   = -1;
+    llm_graph_carry * carry = nullptr;
 
     // return true if the "other" params would result in a graph with the same topology as with the current params
     //   having the same topology allows us to reuse the graph in some cases
@@ -952,6 +986,10 @@ struct llm_graph_params {
                     can_reuse_ubatch &= ubatch.seq_id_unq[s] == other.ubatch.seq_id_unq[s];
                 }
             }
+        }
+
+        if (il0 != other.il0 || il1 != other.il1 || carry != nullptr || other.carry != nullptr) {
+            can_reuse_ubatch = false;
         }
 
         if (!can_reuse_ubatch) {
@@ -1028,6 +1066,13 @@ public:
 
     int64_t get_max_nodes() const;
 
+    // the MoE cache's hybrid registrations made while building this graph (set_hybrid_layer), replayed when a pooled graph is
+    // reused after another graph was built (LLAMA_GRAPH_POOL)
+    // ids non-null: a prefill share registration (set_prefill_layer), else a hybrid one (set_hybrid_layer)
+    // merge: a hot layer's merged lookup ids (set_merge_ids, mids may be null)
+    struct moe_hyb_reg { int32_t il; ggml_tensor * x; ggml_tensor * w; int act; float limit; const ggml_tensor * ids; ggml_tensor * la; ggml_tensor * fids = nullptr;
+                         ggml_tensor * mids = nullptr; bool merge = false; bool hm = false; };
+    std::vector<moe_hyb_reg> moe_hyb_regs;
     void set_max_nodes(int64_t max_nodes);
 
     void reset();
@@ -1064,6 +1109,9 @@ public:
     ggml_tensor * t_h_nextn     = nullptr; // [n_embd, n_outputs] hidden state before final output norm
 
     std::vector<ggml_tensor *> t_layer_inp;
+
+    // layer-major: the tensors this window hands to the next one (name -> graph output)
+    std::vector<std::pair<std::string, ggml_tensor *>> t_carry_out;
 
     std::vector<ggml_tensor *> t_sampled;
     std::vector<ggml_tensor *> t_sampled_probs;
@@ -1120,6 +1168,32 @@ struct llm_graph_amax_src1 {
     ggml_tensor * scale_s; // scale to undo on the matmul result, or nullptr
 };
 
+// tandem.cpp FP4 hot set (DeepSeek-V4.1 Tandem-VQ2): a layer's most-routed experts in MXFP4 next to its VQ2 experts. build_moe_ffn
+// routes once and runs the experts twice: the VQ2 tensors for the other experts, the hot tensors (cache layer il_cache) for the
+// hot ones, each pass with the other's pairs at zero weight (and, from the MoE cache, at distinct zero slots)
+struct llm_moe_hot {
+    ggml_tensor * up   = nullptr;
+    ggml_tensor * gate = nullptr;
+    ggml_tensor * down = nullptr;
+    ggml_tensor * rank = nullptr;   // F32 [n_expert]: rank of a hot expert, >= the stored hot count otherwise
+    int           il_cache = -1;    // the MoE cache's layer index of the hot tensors (n_layer + il)
+};
+
+// one pass of a split MoE layer (build_moe_ffn internal)
+struct llm_moe_split {
+    ggml_tensor * weights  = nullptr; // [1, n_expert_used, n_tokens] router weights, the other pass's pairs zeroed
+    ggml_tensor * ids_slot = nullptr; // [n_expert_used, n_tokens] ids for the MoE cache lookup (in range)
+    ggml_tensor * excl     = nullptr; // [n_expert_used, n_tokens] F32, 1: the pair belongs to the other pass
+    bool          ranged   = false;   // large batch: the ids hold out-of-range ids for the other pass's pairs (zeros)
+    int           il_cache = -1;      // the MoE cache's layer of this pass's experts (il stays the model layer)
+    bool          skip     = false;   // as ranged, for the cold pass (its expert ranges stay: the hot pairs are never uploaded)
+    bool          hm       = false;   // single-token decode: the lookup masks the other pass's pairs (llama_moe_cache::host_masks)
+    ggml_tensor * pidx     = nullptr; // hm, the hot pass: I32 [n_expert_used] 0..n_used-1, its per-pair slot map lookup
+    bool          stop_down = false;  // single split, the cold pass: return the expert outputs before the router weights
+    ggml_tensor * down_add = nullptr; // single split, the hot pass: the cold pass's, added before the router weights
+    int           hyb_il2  = -1;      // single split, the hot pass: the cold cache layer, whose CPU output it adds too
+};
+
 struct llm_graph_context {
     const llama_model & model;
 
@@ -1168,6 +1242,7 @@ struct llm_graph_context {
     const llama_memory_context_i * mctx;
     const llama_cross            * cross;
     const llama_moe_cache        * moe_cache;
+    const llama_moe_chunks       * moe_chunks = nullptr;
 
     const llama_hadamard * hdmd;
 
@@ -1183,6 +1258,11 @@ struct llm_graph_context {
 
     llm_graph_result * res;
 
+    // layer-major window (see llm_graph_params)
+    const int32_t     lm_il0;
+    const int32_t     lm_il1;     // resolved: n_layer when the params say -1
+    llm_graph_carry * lm_carry;
+
     ggml_context * ctx0 = nullptr;
     ggml_cgraph  * gf   = nullptr;
 
@@ -1190,6 +1270,13 @@ struct llm_graph_context {
     virtual ~llm_graph_context() = default;
 
     void cb(ggml_tensor * cur, const char * name, int il) const;
+
+    // layer-major: a carried tensor as a graph input (null when the previous window did not hand it over), and a tensor
+    // handed to the next window (made contiguous, marked as an output)
+    ggml_tensor * carry_in(const char * name) const;
+    void          carry_out(const char * name, ggml_tensor * t) const;
+    bool          lm_first() const { return lm_il0 == 0; }
+    bool          lm_last()  const { return lm_il1 >= n_layer; }
 
     // true when the last layer must be narrowed to the output rows before the nextn hidden state is captured
     bool crop_before_nextn(const ggml_tensor * inp_out_ids) const {
@@ -1223,8 +1310,14 @@ struct llm_graph_context {
               ggml_tensor * w,
               ggml_tensor * cur) const;
 
+    mutable ggml_tensor * moe_pidx = nullptr; // build_moe_ffn: 0..n_expert_used-1 (I32), the hot passes' pair index (host masks)
+    mutable const llm_moe_split * moe_split_cur = nullptr; // build_moe_ffn: the pass being built of a split layer
+    // build_moe_ffn: GPU work of the model (e.g. the shared expert, built but not yet expanded) to queue after the cached
+    // experts and before the join with the CPU experts, so it runs while the CPU computes (LLAMA_SHEXP_PREJOIN)
+    mutable std::vector<ggml_tensor *> moe_pre_join;
+
     // do mat_mul_id, while optionally apply lora and the weight scale
-    // if slots is set, the experts are selected by slots instead of ids, from the MoE cache if cached (see llama_moe_cache::build_lookup)
+    // if slots is set, the experts are read from the MoE cache at these slots (see build_moe_cache_slots)
     ggml_tensor * build_lora_mm_id(
               ggml_tensor * w,   // ggml_tensor * as
               ggml_tensor * cur, // ggml_tensor * b
@@ -1300,7 +1393,8 @@ struct llm_graph_context {
              ggml_tensor * gate_up_exps = nullptr,
              ggml_tensor * selected_experts_in = nullptr,
              ggml_tensor * post_exp_norm = nullptr,
-                   float   post_exp_norm_eps = 1e-5f) const;
+                   float   post_exp_norm_eps = 1e-5f,
+       const llm_moe_hot * hot = nullptr) const;
 
     ggml_tensor * build_moe_ffn(
              ggml_tensor * cur,
@@ -1325,7 +1419,19 @@ struct llm_graph_context {
              ggml_tensor * gate_up_exps_b = nullptr,
              ggml_tensor * selected_experts_in = nullptr,
              ggml_tensor * post_exp_norm = nullptr,
-                   float   post_exp_norm_eps = 1e-5f) const;
+                   float   post_exp_norm_eps = 1e-5f,
+       const llm_moe_hot * hot = nullptr) const;
+
+    // the slots of the selected experts in the MoE cache, nullptr if the experts of the layer are not read from the cache
+    ggml_tensor * build_moe_cache_slots(
+             ggml_tensor * selected_experts,
+             ggml_tensor * up_exps,
+             ggml_tensor * gate_exps,
+             ggml_tensor * down_exps,
+             ggml_tensor * gate_up_exps,
+                     int   il,
+             ggml_tensor * hyb_x = nullptr,   // doorbell mode: the expert input and router weights for the CPU, see set_hybrid_layer
+             ggml_tensor * hyb_w = nullptr) const;
 
     //
     // inputs

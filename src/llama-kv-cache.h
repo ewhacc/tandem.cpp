@@ -171,6 +171,10 @@ public:
 
     const llama_kv_cells & get_cells(llama_seq_id seq_id) const;
 
+    // layer-major prompt processing: the cells' metadata (positions, sequences) as one ubatch's apply left them
+    llama_kv_cells_vec lm_cells_get() const { return v_cells; }
+    void               lm_cells_set(const llama_kv_cells_vec & cells) { v_cells = cells; }
+
     // The stream holding seq_id's cells.
     uint32_t get_stream(llama_seq_id seq_id) const;
 
@@ -422,6 +426,28 @@ public:
     llama_memory_status  get_status() const override;
     const llama_ubatch & get_ubatch() const override;
 
+    // layer-major (llama_context::decode_layer_major): every ubatch is applied first, then each is selected again per layer
+    // window: the cursor and n_kv as that ubatch's apply left them (the cells of later ubatches are causally masked; no
+    // ring reuse in a full-context cache)
+    bool lm_save(size_t i) override {
+        if (ubatches.empty() || i != i_cur) {
+            return false;
+        }
+        if (lm_n_kv.size() <= i) {
+            lm_n_kv.resize(i + 1);
+        }
+        lm_n_kv[i] = n_kv;
+        return true;
+    }
+    bool lm_select(size_t i) override {
+        if (i >= lm_n_kv.size()) {
+            return false;
+        }
+        i_cur = i;
+        n_kv  = lm_n_kv[i];
+        return true;
+    }
+
     //
     // llama_kv_cache_context specific API
     //
@@ -503,6 +529,7 @@ private:
     // as the cache gets filled, the benefit from this heuristic disappears
     int32_t n_kv;
 
+    std::vector<int32_t> lm_n_kv;   // layer-major: n_kv per ubatch
     // see llama_kv_cache::get_n_kv_rows
     uint32_t n_kv_rows = 0;
 };

@@ -392,6 +392,20 @@ typedef struct {
 } block_iq2_xs;
 static_assert(sizeof(block_iq2_xs) == sizeof(ggml_half) + QK_K/8*sizeof(uint16_t) + QK_K/32, "wrong iq2_xs block size/padding");
 
+// VQ2 (tandem.cpp; the first project's DeepSeek-V4.1 2-bit format, spec VQ2_FORMAT.md format 1): 256 k of one row.
+// qs[g] = idx << 7 | s for the 8 weights 8g..8g+7 (idx 9 bits into a learned 512 x 8 codebook, s 7 sign bits, the 8th
+// sign by parity); weight = C[idx][i] * sign * 2^((T - j_c)/2), j_c = (j >> 2c) & 3 for the 32-k sub-block c.
+// 67 bytes of data padded to 68 for 2-byte alignment: 2.125 bpw as stored. The codebook is per model (ggml_vq2_set_table).
+#define QR_VQ2 4
+#define QI_VQ2 (QK_K / (4*QR_VQ2))
+typedef struct {
+    uint16_t qs[QK_K/8];
+    uint16_t j;
+    int8_t   T;
+    uint8_t  pad;
+} block_vq2;
+static_assert(sizeof(block_vq2) == 68, "wrong vq2 block size/padding");
+
 // 2.5625 bpw quants
 typedef struct {
     ggml_half d;

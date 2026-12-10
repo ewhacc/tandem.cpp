@@ -215,6 +215,116 @@ typedef pthread_t ggml_thread_t;
 #include <TargetConditionals.h>
 #endif
 
+// VQ2 (ggml-common.h) against Q8_K activations. The codebook x 512 is exact in int16 (ggml_vq2_table_i16), so each 32-value
+// group (one 2-bit step) is an exact integer sum of int16 weights x int8 activations (AVX2: sign_epi16 + madd_epi16, as the
+// IQ2_XS kernel's grid + 7 signs with even parity); one float multiply-add per group applies 2^((T - j)/2) x d / 512.
+static inline float vq2_cpu_scale(int e) {   // 2^(e/2), the decoder's value (sqrt 2 for odd half-octaves)
+    const int k = e >> 1;                    // floor
+    float p;
+    if (k >= -126 && k <= 127) {
+        union { uint32_t u; float f; } b = { (uint32_t) (k + 127) << 23 };
+        p = b.f;
+    } else {
+        p = ldexpf(1.0f, k);
+    }
+    return (e & 1) ? p*1.41421356237309515f : p;
+}
+
+static inline int vq2_cpu_signs(int code) {  // the 8 signs of a code word: 7 stored, the 8th makes the parity even
+    const int s = code & 0x7F;
+    int p = s ^ (s >> 4); p ^= p >> 2; p ^= p >> 1;   // parity of the 7 bits (portable: MSVC has no __builtin_parity)
+    return s | ((p & 1) << 7);
+}
+
+// 128 x 8 bytes: +1 / -1 per sign of a 7-bit sign index with its even-parity 8th sign (ggml's keven_signs_q2xs); filled by
+// ggml_cpu_init
+static uint64_t vq2_cpu_even_signs_t[128];
+
+static void vq2_cpu_init_signs(void) {
+    for (int k = 0; k < 128; ++k) {
+        const int sg = vq2_cpu_signs(k);
+        uint64_t v = 0;
+        for (int i = 0; i < 8; ++i) {
+            v |= (uint64_t) ((sg >> i) & 1 ? 0xFF : 0x01) << (8*i);
+        }
+        vq2_cpu_even_signs_t[k] = v;
+    }
+}
+
+static void ggml_vec_dot_vq2_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx,
+                                  const void * GGML_RESTRICT vy, size_t by, int nrc) {
+    GGML_UNUSED(bs); GGML_UNUSED(bx); GGML_UNUSED(by); GGML_UNUSED(nrc);
+    assert(n % QK_K == 0);
+    const block_vq2  * GGML_RESTRICT x = (const block_vq2  *) vx;
+    const block_q8_K * GGML_RESTRICT y = (const block_q8_K *) vy;
+    const int nb = n / QK_K;
+    const int16_t * tab = ggml_vq2_table_i16();
+    if (tab == NULL) {
+        // a codebook that is not e4m3 (never written by the converter): the float decoder
+        const ggml_to_float_t to_float = ggml_get_type_traits(GGML_TYPE_VQ2)->to_float;
+        float w[QK_K];
+        double sum = 0.0;
+        for (int ib = 0; ib < nb; ++ib) {
+            to_float(x + ib, w, QK_K);
+            float acc = 0.0f;
+            for (int i = 0; i < QK_K; ++i) {
+                acc += w[i]*(float) y[ib].qs[i];
+            }
+            sum += (double) acc*y[ib].d;
+        }
+        *s = (float) sum;
+        return;
+    }
+#if defined(__AVX2__) && defined(__FMA__)
+    // per 32 values: the activations get the 4 code words' signs (sign_epi8, as ggml's IQ2_XS kernel; Q8_K is within
+    // [-127, 127]), widen to int16 and madd with the int16 grid rows
+    const uint64_t * ks = vq2_cpu_even_signs_t;
+    __m256 acc = _mm256_setzero_ps();
+    for (int ib = 0; ib < nb; ++ib) {
+        const block_vq2 * GGML_RESTRICT b = x + ib;
+        const int8_t    * GGML_RESTRICT q8 = y[ib].qs;
+        const float dy = y[ib].d*(1.0f/512.0f);
+        const float sj[4] = { vq2_cpu_scale(b->T)*dy, vq2_cpu_scale(b->T - 1)*dy, vq2_cpu_scale(b->T - 2)*dy, vq2_cpu_scale(b->T - 3)*dy };
+        const uint16_t * GGML_RESTRICT qs = b->qs;
+        for (int c = 0; c < 8; ++c, qs += 4) {
+            const __m256i sg = _mm256_set_epi64x(ks[qs[3] & 0x7F], ks[qs[2] & 0x7F], ks[qs[1] & 0x7F], ks[qs[0] & 0x7F]);
+            const __m256i a  = _mm256_sign_epi8(_mm256_loadu_si256((const __m256i *) (q8 + 32*c)), sg);
+            const __m256i w01 = _mm256_set_m128i(_mm_loadu_si128((const __m128i *) (tab + 8*(qs[1] >> 7))),
+                                                 _mm_loadu_si128((const __m128i *) (tab + 8*(qs[0] >> 7))));
+            const __m256i w23 = _mm256_set_m128i(_mm_loadu_si128((const __m128i *) (tab + 8*(qs[3] >> 7))),
+                                                 _mm_loadu_si128((const __m128i *) (tab + 8*(qs[2] >> 7))));
+            const __m256i sum = _mm256_add_epi32(_mm256_madd_epi16(w01, _mm256_cvtepi8_epi16(_mm256_castsi256_si128(a))),
+                                                 _mm256_madd_epi16(w23, _mm256_cvtepi8_epi16(_mm256_extracti128_si256(a, 1))));
+            acc = _mm256_fmadd_ps(_mm256_cvtepi32_ps(sum), _mm256_set1_ps(sj[(b->j >> (2*c)) & 3]), acc);
+        }
+    }
+    __m128 r = _mm_add_ps(_mm256_castps256_ps128(acc), _mm256_extractf128_ps(acc, 1));
+    r = _mm_add_ps(r, _mm_movehl_ps(r, r));
+    r = _mm_add_ss(r, _mm_movehdup_ps(r));
+    *s = _mm_cvtss_f32(r);
+#else
+    float sum = 0.0f;
+    for (int ib = 0; ib < nb; ++ib) {
+        const block_vq2 * b = x + ib;
+        const int8_t    * q8 = y[ib].qs;
+        const float dy = y[ib].d*(1.0f/512.0f);
+        for (int c = 0; c < 8; ++c) {
+            int32_t isum = 0;
+            for (int g = 4*c; g < 4*c + 4; ++g) {
+                const int16_t * cb = tab + 8*(b->qs[g] >> 7);
+                const int       sg = vq2_cpu_signs(b->qs[g]);
+                for (int i = 0; i < 8; ++i) {
+                    const int32_t v = (int32_t) cb[i]*q8[8*g + i];
+                    isum += (sg >> i) & 1 ? -v : v;
+                }
+            }
+            sum += (float) isum*vq2_cpu_scale(b->T - ((b->j >> (2*c)) & 3))*dy;
+        }
+    }
+    *s = sum;
+#endif
+}
+
 static const struct ggml_type_traits_cpu type_traits_cpu[GGML_TYPE_COUNT] = {
     [GGML_TYPE_F32] = {
         .from_float               = (ggml_from_float_t) ggml_cpu_fp32_to_fp32,
@@ -238,6 +348,12 @@ static const struct ggml_type_traits_cpu type_traits_cpu[GGML_TYPE_COUNT] = {
         .from_float               = quantize_row_q2_0,
         .vec_dot                  = ggml_vec_dot_q2_0_q8_0,
         .vec_dot_type             = GGML_TYPE_Q8_0,
+        .nrows                    = 1,
+    },
+    [GGML_TYPE_VQ2] = {
+        .from_float               = NULL,
+        .vec_dot                  = ggml_vec_dot_vq2_q8_K,
+        .vec_dot_type             = GGML_TYPE_Q8_K,
         .nrows                    = 1,
     },
     [GGML_TYPE_Q4_0] = {
@@ -1890,6 +2006,35 @@ static void ggml_compute_forward_mul_mat_id(
 
 /////////////////////////////////
 
+// see ggml_host_add
+static void ggml_compute_forward_host_add(struct ggml_tensor * dst) {
+    uint64_t p[2];
+    memcpy(p, dst->op_params, sizeof(p));
+    const float       * data = (const float *) (uintptr_t) p[0];
+    volatile uint32_t * flag = (volatile uint32_t *) (uintptr_t) p[1];
+    GGML_ASSERT(data != NULL && "the doorbell late pass join is only implemented on CUDA");
+
+    const uint32_t seen = flag[1];
+    const int64_t  t0   = ggml_time_us();
+    uint32_t v;
+    while ((v = flag[0]) == seen) {
+        if (ggml_time_us() - t0 > 2000000) {
+            flag[3] = flag[3] + 1;
+            break;
+        }
+    }
+    atomic_thread_fence(memory_order_acquire);   // the file's portable fence (MSVC has no __atomic builtins)
+    flag[1] = v;
+    flag[2] = (uint32_t) ((ggml_time_us() - t0)*1000);
+
+    const float * a = (const float *) dst->src[0]->data;
+    float       * d = (float *) dst->data;
+    const int64_t n = ggml_nelements(dst);
+    for (int64_t i = 0; i < n; i++) {
+        d[i] = a[i] + data[i];
+    }
+}
+
 static void ggml_compute_forward(struct ggml_compute_params * params, struct ggml_tensor * tensor) {
     GGML_ASSERT(params);
 
@@ -2303,6 +2448,21 @@ static void ggml_compute_forward(struct ggml_compute_params * params, struct ggm
                 ggml_compute_forward_opt_step_sgd(params, tensor);
             }
             break;
+        case GGML_OP_HOST_ADD:
+            {
+                if (params->ith == 0) {
+                    ggml_compute_forward_host_add(tensor);
+                }
+            }
+            break;
+        case GGML_OP_MOE_DOORBELL:
+            {
+                GGML_ABORT("MOE_DOORBELL is only implemented on CUDA");
+            }
+        case GGML_OP_GET_ROWS_HOST:
+            {
+                GGML_ABORT("GET_ROWS_HOST is only implemented on CUDA");
+            }
         case GGML_OP_NONE:
             {
                 // nop
@@ -2648,6 +2808,12 @@ static int ggml_get_n_tasks(struct ggml_tensor * node, int n_threads) {
         case GGML_OP_OPT_STEP_SGD:
             {
                 n_tasks = n_threads;
+            } break;
+        case GGML_OP_HOST_ADD:
+        case GGML_OP_MOE_DOORBELL:
+        case GGML_OP_GET_ROWS_HOST:
+            {
+                n_tasks = 1;
             } break;
         case GGML_OP_NONE:
             {
@@ -4032,6 +4198,8 @@ void ggml_cpu_init(void) {
     static bool is_first_call = true;
 
     if (is_first_call) {
+        vq2_cpu_init_signs();
+
         // initialize GELU, Quick GELU, SILU and EXP F32 tables
         {
             const uint64_t t_start = ggml_time_us(); UNUSED(t_start);

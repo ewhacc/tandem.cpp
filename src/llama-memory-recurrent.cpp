@@ -1537,3 +1537,42 @@ int32_t llama_memory_recurrent_context::s_copy(int i) const {
     }
     return (int32_t)(idx * mem->size) + src0;
 }
+
+bool llama_memory_recurrent_context::lm_save(size_t i) {
+    if (is_full || ubatches.empty() || i != i_next) {
+        return false;
+    }
+    if (lm_snaps.size() <= i) {
+        lm_snaps.resize(i + 1);
+    }
+    lm_snap & s = lm_snaps[i];
+    s.head = mem->head;
+    s.n    = mem->n;
+    s.rs_z = mem->rs_z;
+    s.src0.resize(s.n);
+    s.rs_rep.assign(s.n, 0);
+    for (uint32_t j = 0; j < s.n; ++j) {
+        s.src0[j]   = mem->cells[s.head + j].src0;
+        s.rs_rep[j] = mem->cells[s.head + j].rs_rep;
+    }
+    // the first ubatch reads the pending rollback (its s_copy consumes it), the later ones find it consumed
+    s.rs_idx = i == 0 ? mem->rs_idx : std::vector<uint32_t>(mem->rs_idx.size(), 0);
+    return true;
+}
+
+bool llama_memory_recurrent_context::lm_select(size_t i) {
+    if (i >= lm_snaps.size()) {
+        return false;
+    }
+    const lm_snap & s = lm_snaps[i];
+    mem->head = s.head;
+    mem->n    = s.n;
+    mem->rs_z = s.rs_z;
+    for (uint32_t j = 0; j < s.n; ++j) {
+        mem->cells[s.head + j].src0   = s.src0[j];
+        mem->cells[s.head + j].rs_rep = s.rs_rep[j];
+    }
+    mem->rs_idx = s.rs_idx;
+    i_next = i;
+    return true;
+}

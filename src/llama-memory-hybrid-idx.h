@@ -93,6 +93,9 @@ public:
 
     const kpool_layout & kpool_layout_update();
     const kpool_layout & kpool_layout_get() const;
+    // layer-major: a copy of the layout, and putting one back
+    std::shared_ptr<void> kpool_layout_copy() const;
+    void kpool_layout_restore(const std::shared_ptr<void> & lay);
 
     // The pooled keys persist in the idx cache across batches. A sequence edit can regroup the pools
     // from some position on, which stales every pooled key at or after it. POS_CLEAN means none.
@@ -180,6 +183,11 @@ public:
     bool next()  override;
     bool apply() override;
 
+    // layer-major: the base's views, the indexer cache's n_kv, and the k-pool layout and state each ubatch's apply left
+    // (restored into the memory on select, so set_input_kpool sees the layout of that ubatch, as in token-major order)
+    bool lm_save(size_t i) override;
+    bool lm_select(size_t i) override;
+
     //
     // llama_memory_hybrid_idx_context specific API
     //
@@ -228,6 +236,9 @@ private:
 
     // The ubatch kpool_st was built for, guards against reads before apply.
     size_t i_kpool = SIZE_MAX;
+
+    std::vector<std::unique_ptr<kpool_state>> lm_kst;
+    std::vector<std::shared_ptr<void>>        lm_klay;   // llama_memory_hybrid_idx::kpool_layout, type-erased (incomplete here)
 
     // Whether this context tracks k-pool states.
     bool kpool_track() const;

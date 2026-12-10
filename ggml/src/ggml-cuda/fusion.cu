@@ -50,6 +50,11 @@ static bool ggml_cuda_should_fuse_mul_mat(const ggml_tensor * ffn_up,
         return false;
     }
 
+    // an expert range writes only part of its result
+    if (is_mul_mat_id && (ggml_get_op_params_i32(ffn_up, GGML_MUL_MAT_ID_RANGED_PARAM) || ggml_get_op_params_i32(ffn_gate, GGML_MUL_MAT_ID_RANGED_PARAM))) {
+        return false;
+    }
+
     if (ggml_get_src_scale(ffn_up, 0) || ggml_get_src_scale(ffn_gate, 0)) {
         if (!ggml_cuda_mm_weight_scale_fusable(ffn_up) || !ggml_cuda_mm_weight_scale_fusable(ffn_gate)) {
             return false;
@@ -1124,6 +1129,7 @@ static bool ggml_cuda_can_fuse(const struct ggml_cgraph *                cgraph,
         // the chain must feed hc_post->src[2]; a bias on either scale is not handled
         if (ggml_check_edges(cgraph, node_idx, {{1, 0, 0}, {2, 0, 1}, {3, 2, 2}}) &&
             ggml_get_unary_op(sigmoid) == GGML_UNARY_OP_SIGMOID &&
+            ggml_get_op_params_i32(cgraph->nodes[node_idx + 3], 0) == 0 && // not the post_sig / post_affine variants
             ggml_get_op_params_f32(scale_in, 1) == 0.0f && ggml_get_op_params_f32(scale_out, 1) == 0.0f &&
             scale_in->src[0]->type == GGML_TYPE_F32 && scale_out->type == GGML_TYPE_F32 &&
             ggml_are_same_shape(scale_in->src[0], scale_out)) {
@@ -1952,6 +1958,85 @@ static int ggml_cuda_try_fuse_inkling2(ggml_backend_cuda_context * cuda_ctx, ggm
     }
 }
 
+// run of copies (llama-moe, GGML_CUDA_CPY_RUN, default 1): consecutive f32 -> f32 CPY nodes (view nodes between them are
+// skipped) with the same shape and the same source / destination strides run as one kernel, one grid row per copy.
+// qwen4exp writes the conv-state tail into each rollback slot this way: 4-5 copies per linear layer, each a 2D memcpy
+// (a blit kernel on HIP, ~2 us apiece). Not merged when a later copy reads the buffer an earlier one writes.
+struct ggml_cuda_cpy_run_args { const char * src[8]; char * dst[8]; };
+
+static __global__ void k_cpy_run_f32(const ggml_cuda_cpy_run_args a, const int64_t ne0, const int64_t ne1, const int64_t ne2, const int64_t n,
+        const int64_t s1, const int64_t s2, const int64_t s3, const int64_t d1, const int64_t d2, const int64_t d3,
+        const int64_t s0, const int64_t d0) {
+    // 32-bit index math (the launcher checks n < 2^31): the copies are small, 64-bit divisions dominated them
+    const int k = blockIdx.x*blockDim.x + threadIdx.x;
+    if (k >= (int) n) {
+        return;
+    }
+    const int k1 = k / (int) ne0, k2 = k1 / (int) ne1;
+    const int i0 = k - k1*(int) ne0, i1 = k1 - k2*(int) ne1, i2 = k2 % (int) ne2, i3 = k2 / (int) ne2;
+    const float v = *(const float *) (a.src[blockIdx.y] + i0*s0 + i1*s1 + i2*s2 + i3*s3);
+    *(float *) (a.dst[blockIdx.y] + i0*d0 + i1*d1 + i2*d2 + i3*d3) = v;
+}
+
+static const ggml_tensor * ggml_cuda_view_root(const ggml_tensor * t) {
+    while (t->view_src) { t = t->view_src; }
+    return t;
+}
+
+static int ggml_cuda_cpy_run(ggml_backend_cuda_context & ctx, ggml_cgraph * cgraph, int i) {
+    static const bool on = getenv("GGML_CUDA_CPY_RUN") == nullptr || atoi(getenv("GGML_CUDA_CPY_RUN")) != 0;
+    const ggml_tensor * a = cgraph->nodes[i];
+    if (!on || a->op != GGML_OP_CPY || a->src[0]->type != GGML_TYPE_F32 || a->src[1]->type != GGML_TYPE_F32) {
+        return 0;
+    }
+    const ggml_tensor * as = a->src[0], * ad = a->src[1];
+    int idx[8]; int n = 0; idx[n++] = i;
+    int j = i + 1;
+    for (; j < cgraph->n_nodes && n < 8; ++j) {
+        const ggml_tensor * b = cgraph->nodes[j];
+        if (ggml_cuda_is_view_or_noop(b)) {
+            continue;
+        }
+        if (b->op != GGML_OP_CPY || (b->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
+            break;
+        }
+        const ggml_tensor * bs = b->src[0], * bd = b->src[1];
+        bool same = bs->type == GGML_TYPE_F32 && bd->type == GGML_TYPE_F32;
+        for (int d = 0; d < 4 && same; ++d) {
+            same = bs->ne[d] == as->ne[d] && bd->ne[d] == ad->ne[d] && bs->nb[d] == as->nb[d] && bd->nb[d] == ad->nb[d];
+        }
+        // a later copy must not read what an earlier one writes
+        for (int k = 0; k < n && same; ++k) {
+            same = ggml_cuda_view_root(bs) != ggml_cuda_view_root(cgraph->nodes[idx[k]]->src[1]);
+        }
+        if (!same) {
+            break;
+        }
+        idx[n++] = j;
+    }
+    if (n < 2 || ggml_nelements(as) != ggml_nelements(ad) || ggml_nelements(as) >= INT32_MAX) {
+        return 0;
+    }
+    // the destination has the source's shape in every merged copy (ggml_cpy allows a reshape; only the plain case here)
+    for (int d = 0; d < 4; ++d) {
+        if (as->ne[d] != ad->ne[d]) {
+            return 0;
+        }
+    }
+    ggml_cuda_cpy_run_args args = {};
+    for (int k = 0; k < n; ++k) {
+        args.src[k] = (const char *) cgraph->nodes[idx[k]]->src[0]->data;
+        args.dst[k] = (char *) cgraph->nodes[idx[k]]->src[1]->data;
+    }
+    const int64_t ne = ggml_nelements(as);
+    const dim3 grid((unsigned) ((ne + 255)/256), n);
+    k_cpy_run_f32<<<grid, 256, 0, ctx.stream()>>>(args, as->ne[0], as->ne[1], as->ne[2], ne,
+        as->nb[1], as->nb[2], as->nb[3], ad->nb[1], ad->nb[2], ad->nb[3], as->nb[0], ad->nb[0]);
+    CUDA_CHECK(cudaGetLastError());
+    return idx[n - 1] - i;
+}
+
+
 // try and fuse nodes and return the number of nodes to skip
 int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
     if (int n = ggml_cuda_try_fuse_inkling2(cuda_ctx, cgraph, i)) {
@@ -1959,6 +2044,13 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
     }
 
     ggml_tensor * node = cgraph->nodes[i];
+
+    if (node->op == GGML_OP_CPY) {
+        const int n_cpy = ggml_cuda_cpy_run(*cuda_ctx, cgraph, i);
+        if (n_cpy > 0) {
+            return n_cpy;
+        }
+    }
 
     // a scaled matmul only takes part in the gate/up/GLU fusion, which passes its weight scale on
     const bool scaled_mm = (node->op == GGML_OP_MUL_MAT || node->op == GGML_OP_MUL_MAT_ID) && ggml_get_src_scale(node, 0);

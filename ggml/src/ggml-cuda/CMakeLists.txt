@@ -253,6 +253,8 @@ if (CUDAToolkit_FOUND)
         # CCCL 3.2 onwards will require a cpp-standard-compliant preprocessor for MSVC
         # https://github.com/NVIDIA/cccl/pull/6827
         list(APPEND CUDA_CXX_FLAGS /Zc:preprocessor)
+        # tandem.cpp: cuda.h gives CUtensorMap its alignas only for a C++11 __cplusplus, which MSVC reports only with this (hc-basalt.cu)
+        list(APPEND CUDA_CXX_FLAGS /Zc:__cplusplus)
     endif()
 
     list(JOIN   CUDA_CXX_FLAGS " " CUDA_CXX_FLAGS_JOINED)  # pass host compiler flags as a single argument

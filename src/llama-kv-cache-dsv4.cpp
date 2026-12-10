@@ -2021,6 +2021,29 @@ bool llama_kv_cache_dsv4_raw_context::apply() {
     return res;
 }
 
+bool llama_kv_cache_dsv4_raw_context::lm_save(size_t i) {
+    if (kv_swa == nullptr || ubatches_write.empty() || i != i_next) {
+        return false;
+    }
+    if (lm_cells.size() <= i) {
+        lm_cells.resize(i + 1);
+        lm_n_kv.resize(i + 1);
+    }
+    lm_cells[i] = kv_swa->lm_cells_get();
+    lm_n_kv[i]  = n_kv;
+    return true;
+}
+
+bool llama_kv_cache_dsv4_raw_context::lm_select(size_t i) {
+    if (i >= lm_cells.size() || i >= ubatches.size()) {
+        return false;
+    }
+    i_next = i;
+    n_kv   = lm_n_kv[i];
+    kv_swa->lm_cells_set(lm_cells[i]);
+    return true;
+}
+
 llama_memory_status llama_kv_cache_dsv4_raw_context::get_status() const {
     return status;
 }
@@ -2294,6 +2317,21 @@ bool llama_kv_cache_dsv4_context::apply() {
     kv->refill_comp_mirrors();
 
     return res;
+}
+
+bool llama_kv_cache_dsv4_context::lm_save(size_t i) {
+    return i == i_next && ctx_raw->lm_save(i);
+}
+
+bool llama_kv_cache_dsv4_context::lm_select(size_t i) {
+    if (i >= ubatches.size() || !ctx_raw->lm_select(i)) {
+        return false;
+    }
+    ctx_csa->lm_select(i);
+    ctx_hca->lm_select(i);
+    ctx_lid->lm_select(i);
+    i_next = i;
+    return true;
 }
 
 llama_memory_status llama_kv_cache_dsv4_context::get_status() const {

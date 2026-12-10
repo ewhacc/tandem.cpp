@@ -268,6 +268,18 @@ bool llama_memory_hybrid_context::apply() {
     return res;
 }
 
+bool llama_memory_hybrid_context::lm_save(size_t i) {
+    return i == i_next && ctx_attn->lm_save(i) && ctx_recr->lm_save(i);
+}
+
+bool llama_memory_hybrid_context::lm_select(size_t i) {
+    if (!ctx_attn->lm_select(i) || !ctx_recr->lm_select(i)) {
+        return false;
+    }
+    i_next = i;
+    return true;
+}
+
 llama_memory_status llama_memory_hybrid_context::get_status() const {
     return status;
 }

@@ -95,6 +95,12 @@ struct llama_memory_context_i {
 
     // get the status of the memory context - used for error handling and checking if any updates would be applied
     virtual llama_memory_status get_status() const = 0;
+
+    // layer-major prompt processing (LLAMA_LAYER_MAJOR, plans/layer-major-prefill.md): all ubatches are applied first, each
+    // followed by lm_save(i), which keeps what the graph inputs of ubatch i read from the live memory; lm_select(i) then
+    // points the context (and that state) back at ubatch i before each of its layer-window graphs. false: not supported
+    virtual bool lm_save(size_t i)   { (void) i; return false; }
+    virtual bool lm_select(size_t i) { (void) i; return false; }
 };
 
 using llama_memory_context_ptr = std::unique_ptr<llama_memory_context_i>;

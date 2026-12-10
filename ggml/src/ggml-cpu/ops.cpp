@@ -11710,6 +11710,9 @@ static void ggml_compute_forward_dsv4_hc_pre_f32(
 
     const float scale = ggml_get_op_params_f32(dst, 0);
     const bool  gated = ggml_get_op_params_i32(dst, 1) != 0;
+    const bool  affine  = ggml_get_op_params_i32(dst, 2) != 0; // weights are gate logits (ggml_dsv4_hc_pre_affine)
+    const float aff_eps = affine ? ggml_get_op_params_f32(dst, 3) : 0.0f;
+    const float aff_s   = affine ? *(const float *) dst->src[2]->data : 0.0f;
 
     GGML_ASSERT(dst->ne[0] == n_embd);
     GGML_ASSERT(dst->ne[1] == n_tokens);
@@ -11747,6 +11750,13 @@ static void ggml_compute_forward_dsv4_hc_pre_f32(
                 wv = 1.0f / (1.0f + expf(-gv));
             } else {
                 wv = *(const float *) ((const char *) weights->data + ih*nbw0 + it*nbw1);
+                if (affine) {
+                    // mul -> add -> sigmoid -> scale_bias(1, eps), kept separate as the unfused ops
+                    volatile float m = wv * aff_s;
+                    volatile float v = m + *(const float *) ((const char *) dst->src[3]->data + ih*dst->src[3]->nb[0]);
+                    volatile float g = 1.0f / (1.0f + expf(-v));
+                    wv = g + aff_eps;
+                }
             }
             sum += xv * wv;
         }
@@ -11826,13 +11836,33 @@ static void ggml_compute_forward_dsv4_hc_post_f32(
     const int64_t ir0 = dr * ith;
     const int64_t ir1 = MIN(ir0 + dr, nr);
 
+    const int   post_sig = ggml_get_op_params_i32(dst, 0); // post holds logits: post_out * sigmoid(post_in * post)
+    const float post_in  = ggml_get_op_params_f32(dst, 1);
+    const float post_out = ggml_get_op_params_f32(dst, 2);
+
     for (int64_t ir = ir0; ir < ir1; ++ir) {
         const int64_t i0     = ir % n_embd;
         const int64_t idst   = (ir / n_embd) % hc;
         const int64_t it     = ir / (n_embd * hc);
 
-        const float xv = *(const float *) ((const char *) x->data    + i0*nbx0 + it*nbx1);
-        const float pv = *(const float *) ((const char *) post->data + idst*nbp0 + it*nbp1);
+        float xv = *(const float *) ((const char *) x->data    + i0*nbx0 + it*nbx1);
+        if (dst->src[4]) {
+            const ggml_tensor * add = dst->src[4];
+            const ggml_tensor * ag  = dst->src[5];
+            const float g = 1.0f / (1.0f + expf(-*(const float *) ((const char *) ag->data + it*ag->nb[1])));
+            const float a = *(const float *) ((const char *) add->data + i0*add->nb[0] + it*add->nb[1]);
+            volatile float prod = a * g; // keep mul and add separate, as the unfused ops
+            xv = xv + prod;
+        }
+        float pv = *(const float *) ((const char *) post->data + idst*nbp0 + it*nbp1);
+        if (post_sig == 2) {
+            // gate logits (ggml_dsv4_hc_post_affine): mul -> add -> sigmoid -> scale, kept separate as the unfused ops
+            volatile float m = pv * *(const float *) dst->src[6]->data;
+            volatile float v = m + *(const float *) ((const char *) dst->src[7]->data + idst*dst->src[7]->nb[0]);
+            pv = post_out * (1.0f / (1.0f + expf(-v)));
+        } else if (post_sig) {
+            pv = post_out * (1.0f / (1.0f + expf(-(post_in * pv))));
+        }
 
         float sum = xv * pv;
         if (comb) {

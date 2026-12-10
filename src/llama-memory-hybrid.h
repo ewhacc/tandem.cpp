@@ -121,6 +121,10 @@ public:
     llama_memory_status  get_status() const override;
     const llama_ubatch & get_ubatch() const override;
 
+    // layer-major: both halves' per-ubatch views and the cursor (llama_kv_cache_context, llama_memory_recurrent_context)
+    bool lm_save(size_t i) override;
+    bool lm_select(size_t i) override;
+
     //
     // llama_memory_hybrid_context
     //

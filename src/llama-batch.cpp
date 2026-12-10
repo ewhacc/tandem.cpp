@@ -995,7 +995,14 @@ llama_ubatch llama_batch_allocr::ubatch_add(const std::vector<int32_t> & idxs, u
     const bool has_srow  = !state_row_vec.empty();
 
     const int64_t n_embd_all  = use_embd  ? (int64_t) n_tokens*n_embd       : 0;
-    const int64_t n_state_all = has_state ? (int64_t) n_tokens*n_embd_state : 0;
+    // llama-moe: a ubatch of consecutive batch rows points at the batch's state rows instead of copying them (MTP prompt
+    // catch-up: ~10 KB a token into fresh per-ubatch vectors, ~100 ms per 8192 tokens in page faults on pcbox1); state_vec
+    // lives until the next init/clear, past the decode that uses the ubatch
+    bool state_contig = has_state;
+    for (size_t i = 1; state_contig && i < idxs.size(); ++i) {
+        state_contig = idxs[i] == idxs[0] + (int32_t) i;
+    }
+    const int64_t n_state_all = has_state && !state_contig ? (int64_t) n_tokens*n_embd_state : 0;
     const int64_t n_pos_all   =             (int64_t) n_tokens*n_pos_per_embd;
 
     udata->token     .resize(n_tokens);
@@ -1032,7 +1039,7 @@ llama_ubatch llama_batch_allocr::ubatch_add(const std::vector<int32_t> & idxs, u
             udata->type[i] = is_embd_vec[idxs[i]];
         }
 
-        if (has_state) {
+        if (has_state && !state_contig) {
             memcpy(udata->embd_state.data() + i*n_embd_state, state_vec.data() + (int64_t) idxs[i]*n_embd_state, n_embd_state*sizeof(float));
         }
 
@@ -1094,7 +1101,7 @@ llama_ubatch llama_batch_allocr::ubatch_add(const std::vector<int32_t> & idxs, u
 
         /*.token        =*/ use_token ? udata->token.data() : nullptr,
         /*.embd         =*/ use_embd  ? udata->embd.data()  : nullptr,
-        /*.embd_state   =*/ has_state ? udata->embd_state.data() : nullptr,
+        /*.embd_state   =*/ !has_state ? nullptr : state_contig ? state_vec.data() + (int64_t) idxs[0]*n_embd_state : udata->embd_state.data(),
         /*.embd_row     =*/ has_row   ? udata->embd_row.data()   : nullptr,
         /*.pos          =*/ udata->pos.data(),
         /*.n_seq_id     =*/ udata->n_seq_id.data(),

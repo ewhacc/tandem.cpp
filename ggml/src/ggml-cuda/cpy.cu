@@ -426,6 +426,40 @@ static bool ggml_cuda_cpy_as_memcpy_2d(const ggml_tensor * src0, const ggml_tens
     return spitch >= width && dpitch >= width;
 }
 
+// llama-moe: small same-type device copies as a kernel instead of cudaMemcpyAsync / cudaMemcpy2DAsync. In a decode graph each
+// such copy (the GDN conv state, the attention caches' rows) ran as a memcpy node of ~4.4 us plus gaps (qwen4exp, 5090: 58.7
+// per token, 0.26 ms) for at most a few hundred KiB. The widest move (16, 8, 4 or 1 bytes) every address and pitch allows.
+// GGML_CUDA_CPY_MEMCPY=1: the memcpy calls as before; larger than GGML_CUDA_CPY_KERNEL_MAX bytes (default 4 MiB): memcpy.
+template <typename T>
+static __global__ void k_copy_rows(const char * __restrict__ src, char * __restrict__ dst, const int64_t w, const int64_t height,
+        const int64_t spitch, const int64_t dpitch) { // w: elements of T per row
+    const int64_t n = w*height;
+    for (int64_t i = (int64_t) blockIdx.x*blockDim.x + threadIdx.x; i < n; i += (int64_t) gridDim.x*blockDim.x) {
+        const int64_t r = i / w, c = i % w;
+        ((T *) (dst + r*dpitch))[c] = ((const T *) (src + r*spitch))[c];
+    }
+}
+
+static bool ggml_cuda_copy_kernel(const char * src, char * dst, size_t width, size_t height, size_t spitch, size_t dpitch, cudaStream_t stream) {
+    static const bool off = getenv("GGML_CUDA_CPY_MEMCPY") && atoi(getenv("GGML_CUDA_CPY_MEMCPY")) != 0;
+    static const size_t max_bytes = getenv("GGML_CUDA_CPY_KERNEL_MAX") ? (size_t) atoll(getenv("GGML_CUDA_CPY_KERNEL_MAX")) : (size_t) 4 << 20;
+    if (off || width*height > max_bytes || width*height == 0) {
+        return false;
+    }
+    const uintptr_t a = (uintptr_t) src | (uintptr_t) dst | width | spitch | dpitch;
+    const size_t es = a % 16 == 0 ? 16 : a % 8 == 0 ? 8 : a % 4 == 0 ? 4 : 1; // widest move every address and pitch allows
+    const int64_t w = (int64_t) (width/es), n = w*(int64_t) height;
+    const int threads = 256;
+    const int blocks = (int) std::min<int64_t>((n + threads - 1)/threads, 1024);
+    switch (es) {
+        case 16: k_copy_rows<uint4><<<blocks, threads, 0, stream>>>(src, dst, w, height, spitch, dpitch); break;
+        case 8:  k_copy_rows<uint2><<<blocks, threads, 0, stream>>>(src, dst, w, height, spitch, dpitch); break;
+        case 4:  k_copy_rows<uint32_t><<<blocks, threads, 0, stream>>>(src, dst, w, height, spitch, dpitch); break;
+        default: k_copy_rows<uint8_t><<<blocks, threads, 0, stream>>>(src, dst, w, height, spitch, dpitch); break;
+    }
+    return true;
+}
+
 void ggml_cuda_cpy(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, ggml_tensor * src1) {
     const int64_t ne = ggml_nelements(src0);
     GGML_ASSERT(ne == ggml_nelements(src1));
@@ -471,10 +505,11 @@ void ggml_cuda_cpy(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, gg
             CUDA_CHECK(mudnnMemcpyAsync(ctx, src1, src0));
         } else
 #endif // GGML_USE_MUSA && GGML_MUSA_MUDNN_COPY
-        {
+        if (!ggml_cuda_copy_kernel(src0_ddc, src1_ddc, ggml_nbytes(src0), 1, ggml_nbytes(src0), ggml_nbytes(src0), main_stream)) {
             CUDA_CHECK(cudaMemcpyAsync(src1_ddc, src0_ddc, ggml_nbytes(src0), cudaMemcpyDeviceToDevice, main_stream));
         }
     } else if (ggml_cuda_cpy_as_memcpy_2d(src0, src1, mc_width, mc_height, mc_spitch, mc_dpitch)) {
+        if (!ggml_cuda_copy_kernel(src0_ddc, src1_ddc, mc_width, mc_height, mc_spitch, mc_dpitch, main_stream))
         CUDA_CHECK(cudaMemcpy2DAsync(src1_ddc, mc_dpitch, src0_ddc, mc_spitch,
                                      mc_width, mc_height, cudaMemcpyDeviceToDevice, main_stream));
     } else if (src0->type == GGML_TYPE_F8_E4M3 && src1->type == GGML_TYPE_F8_E4M3) {

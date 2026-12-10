@@ -1,6 +1,7 @@
 #pragma once
 
 #include "common.cuh"
+#include "vq2.cuh"
 
 #include <cstdint>
 
@@ -1179,6 +1180,42 @@ static __device__ __forceinline__ float vec_dot_iq2_xs_q8_1(
     const int sumi = (sumi0*ls0 + sumi1*ls1 + (sumi0 + sumi1)/2)/4;
     const float d = __half2float(bq2->d) * __low2float(bq8_1[iqs/2].ds);
     return d * sumi;
+}
+
+// VQ2 (vq2.cuh): one call = ints iqs, iqs+1 = 4 codes = the 32-k sub-block c = iqs/2 = one q8_1 block. The codebook is
+// learned (not integer), so the products run in float: half table entry x int8 activation.
+#define VDR_VQ2_Q8_1_MMVQ 2
+
+static __device__ __forceinline__ float vec_dot_vq2_q8_1(
+    const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs) {
+
+    const block_vq2  * b = (const block_vq2 *) vbq + kbx;
+    const int          c = iqs/2;
+    const block_q8_1 * y = bq8_1 + c;
+    const int q[2] = { get_int_b2(b->qs, iqs + 0), get_int_b2(b->qs, iqs + 1) };
+
+    float sum = 0.0f;
+#pragma unroll
+    for (int l = 0; l < 4; ++l) {
+        const uint32_t code = (uint32_t) (q[l/2] >> (16*(l%2))) & 0xFFFF;
+        const uint32_t sg   = vq2_signs(code);
+        const uint4    t    = vq2_tab[code >> 7];
+        const uint32_t w[4] = { t.x, t.y, t.z, t.w };
+        const int      u[2] = { get_int_b4(y->qs, 2*l + 0), get_int_b4(y->qs, 2*l + 1) };
+#pragma unroll
+        for (int m = 0; m < 4; ++m) {
+            // flip the two halves' sign bits by the code's signs for elements 2m, 2m+1
+            const uint32_t flip = (((sg >> (2*m)) & 1) << 15) | (((sg >> (2*m + 1)) & 1) << 31);
+            const uint32_t hw   = w[m] ^ flip;
+            const float2   f    = __half22float2(*(const half2 *) &hw);
+            const int      a0   = (int8_t) (u[m/2] >> (16*(m%2) + 0));
+            const int      a1   = (int8_t) (u[m/2] >> (16*(m%2) + 8));
+            sum = fmaf(f.x, (float) a0, sum);
+            sum = fmaf(f.y, (float) a1, sum);
+        }
+    }
+    const float sc = vq2_scale(b->T - ((b->j >> (2*c)) & 3));
+    return sum * sc * __low2float(y->ds);
 }
 
 #define VDR_IQ2_S_Q8_1_MMVQ 2

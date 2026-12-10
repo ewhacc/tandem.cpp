@@ -181,6 +181,11 @@ public:
     bool next()  override;
     bool apply() override;
 
+    // layer-major: per ubatch, the slot (head, n, rs_z), the source rows and the replayed token counts of its cells, and the
+    // rollback indices (pending for the first ubatch, consumed by its s_copy before the second in token-major order)
+    bool lm_save(size_t i) override;
+    bool lm_select(size_t i) override;
+
     llama_memory_status  get_status() const override;
     const llama_ubatch & get_ubatch() const override;
 
@@ -213,6 +218,15 @@ private:
     llama_memory_recurrent * mem;
 
     size_t i_next = 0;
+
+    struct lm_snap {
+        uint32_t head = 0, n = 0;
+        int32_t  rs_z = -1;
+        std::vector<int32_t>  src0;
+        std::vector<uint32_t> rs_rep; // rs_replay: the pending tokens each cell replays in this ubatch (find_slot sets them)
+        std::vector<uint32_t> rs_idx;
+    };
+    std::vector<lm_snap> lm_snaps;
 
     std::vector<llama_ubatch> ubatches;
 

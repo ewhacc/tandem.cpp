@@ -5,6 +5,13 @@
 
 #include <cstdint>
 
+static __global__ void mmq_fill_i32(int32_t * __restrict__ x, const int32_t v, const int n) {
+    const int i = blockIdx.x*blockDim.x + threadIdx.x;
+    if (i < n) {
+        x[i] = v;
+    }
+}
+
 static void ggml_cuda_mul_mat_q_switch_type(ggml_backend_cuda_context & ctx, const mmq_args & args, cudaStream_t stream, const ggml_prec prec_src1) {
     switch (args.type_x) {
         case GGML_TYPE_Q1_0:
@@ -262,6 +269,11 @@ void ggml_cuda_mul_mat_q(
         }
 
         J_best = ggml_cuda_mmq_get_J_best(src0->type, ncols_opt, fallback, cc, smpbo, prec_src1, &nthreads_best);
+        // llama-moe: GGML_CUDA_MMQ_ID_J_MAX=N caps the tile width of expert matmuls (MUL_MAT_ID), for A/B tests
+        static const int id_jmax = getenv("GGML_CUDA_MMQ_ID_J_MAX") ? atoi(getenv("GGML_CUDA_MMQ_ID_J_MAX")) : 0;
+        if (ids && id_jmax >= 8 && J_best > id_jmax) {
+            J_best = ggml_cuda_mmq_get_J_best(src0->type, std::min<int64_t>(ncols_opt, id_jmax), fallback, cc, smpbo, prec_src1, &nthreads_best);
+        }
     }
     GGML_ASSERT(J_best > 0);
 
@@ -339,6 +351,15 @@ void ggml_cuda_mul_mat_q(
         const int si1  = ids->nb[1] / ggml_element_size(ids);
         const int sis1 = nb12 / nb11;
 
+        // ids of experts outside [0, ne02) (an expert range of a large batch, see llama_moe_cache::get_chunks) are skipped:
+        // the helper leaves their entries of ids_src1 unwritten, so they point at a row the matrix multiplication does not read
+        // (the last compact row, unused if any pair is skipped) or, for the forward map, at a valid column
+        mmq_fill_i32<<<(ne_get_rows + 255)/256, 256, 0, stream>>>(ids_src1.get(), dedup_bcast ? ne_get_rows - 1 : 0, ne_get_rows);
+        // the tile list is indexed by column position over all pairs: with pairs skipped, the seams past the counted columns are
+        // never written. Zeroed entries are empty tiles (col_low == col_high), which the kernels skip
+        if (ggml_get_op_params_i32(dst, GGML_MUL_MAT_ID_RANGED_PARAM) != 0) {
+            CUDA_CHECK(cudaMemsetAsync(tile_spec.get(), 0, ntj*sizeof(ggml_cuda_mm_id_tile_spec), stream));
+        }
         ggml_cuda_launch_mm_ids_helper((const int32_t *) ids->data, ids_src1.get(), ids_dst.get(), tile_spec.get(),
             ne02, ne12, n_expert_used, ne11, J_best, si1, sis1, /*write_inverse =*/ dedup_bcast, stream);
         CUDA_CHECK(cudaGetLastError());

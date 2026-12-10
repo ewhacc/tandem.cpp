@@ -18,12 +18,18 @@ if(DEFINED LLAMA_WEBUI_HF_BUCKET)
     message(DEPRECATION "LLAMA_WEBUI_HF_BUCKET is deprecated, use LLAMA_UI_HF_BUCKET instead")
 endif()
 
+# tandem.cpp: llama.cpp b13005 = 0a069810e, the base of this fork
+set(TANDEM_UI_VERSION "b13005" CACHE STRING "prebuilt UI version (the llama.cpp build this fork is based on)")
+
 # Resolve HF asset version: explicit env var > derived from build number > unset
 if(DEFINED ENV{HF_WEBUI_VERSION})
     set(HF_UI_VERSION "$ENV{HF_WEBUI_VERSION}")
     message(DEPRECATION "HF_WEBUI_VERSION env var is deprecated, use HF_UI_VERSION instead")
 elseif(DEFINED ENV{HF_UI_VERSION})
     set(HF_UI_VERSION "$ENV{HF_UI_VERSION}")
+elseif(DEFINED TANDEM_UI_VERSION)
+    # tandem.cpp: fork build numbers are not in ggml-org's UI bucket; use the prebuilt UI of the llama.cpp build we are based on
+    set(HF_UI_VERSION "${TANDEM_UI_VERSION}")
 elseif(DEFINED LLAMA_BUILD_NUMBER)
     set(HF_UI_VERSION "b${LLAMA_BUILD_NUMBER}")
     # a shallow clone has no history, so the build number from git is wrong:

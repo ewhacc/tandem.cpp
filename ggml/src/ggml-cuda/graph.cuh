@@ -81,6 +81,9 @@ struct ggml_cuda_concurrent_event {
     std::vector<const ggml_tensor *> original_order;
 
     const ggml_tensor * join_node;
+    // llama-moe: when set, the fork is recorded right before this node runs (the region's first node), so it does not depend
+    // on the fork node running unfused (a fused group's last node is the only one the upstream path checks)
+    const ggml_tensor * first_node = nullptr;
 
     ggml_cuda_concurrent_event() = default;
 
@@ -103,7 +106,8 @@ struct ggml_cuda_concurrent_event {
     , n_streams(other.n_streams)
     , stream_mapping(std::move(other.stream_mapping))
     , original_order(std::move(other.original_order))
-    , join_node(other.join_node) {
+    , join_node(other.join_node)
+    , first_node(other.first_node) {
         other.fork_event = nullptr;
     }
 
@@ -111,8 +115,9 @@ struct ggml_cuda_concurrent_event {
     // 2. check whether all srcs are either within the branch or outside the nodes covered by ggml_cuda_concurrent_event
     // we assume all nodes have the same buffer
     bool is_valid() const {
+        // llama-moe: a branch may stay on the main stream (stream 0, see first_node); ranges are indexed by stream number
         std::vector<std::vector<std::pair<int64_t, int64_t>>> write_ranges;
-        write_ranges.resize(n_streams);
+        write_ranges.resize(n_streams + 1);
 
         // get join_node's memory range to exclude from overlap checking.
         // multiple nodes can use join_node's buffer; we synchronize on the join node.
@@ -130,11 +135,10 @@ struct ggml_cuda_concurrent_event {
                 continue;
             }
 
-            // concurrent streams begin from 1
-            write_ranges[stream - 1].emplace_back(t_start, t_end);
+            write_ranges[stream].emplace_back(t_start, t_end);
         }
 
-        for (int i = 0; i < n_streams; ++i) {
+        for (int i = 0; i <= n_streams; ++i) {
             // sorts first by start then by end of write range
             std::sort(write_ranges[i].begin(), write_ranges[i].end());
         }
@@ -153,8 +157,8 @@ struct ggml_cuda_concurrent_event {
 
             // check if this buffer's write data overlaps with another stream's
             std::pair<int64_t, int64_t> data_range = std::make_pair(t_start, t_end);
-            for (int i = 0; i < n_streams; ++i) {
-                if (i == stream - 1) {
+            for (int i = 0; i <= n_streams; ++i) {
+                if (i == stream) {
                     continue;
                 }
                 auto it = std::lower_bound(write_ranges[i].begin(), write_ranges[i].end(), data_range);
@@ -214,6 +218,10 @@ struct ggml_cuda_concurrent_event {
 
 struct ggml_cuda_stream_context {
     std::unordered_map<const ggml_tensor *, ggml_cuda_concurrent_event> concurrent_events;
+    // llama-moe (GGML_CUDA_SHEXP_STREAM): the concurrent regions of each graph this context optimized, swapped into
+    // concurrent_events while that graph runs (the scheduler optimizes all of its splits before computing them, and one
+    // shared map kept only the last split's regions)
+    std::unordered_map<const ggml_cgraph *, std::unordered_map<const ggml_tensor *, ggml_cuda_concurrent_event>> llm_regions;
 
     void reset() {
         concurrent_events.clear();
