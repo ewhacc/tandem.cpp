@@ -7,7 +7,7 @@ Qwen3.8-Flash-Next, Qwen4-35B-A3B, DeepSeek-V4.1-Flash, gpt-oss-120b, GLM-4.5-Ai
 of weights.
 
 It is an independent project, not affiliated with ggml-org. Based on llama.cpp `0a069810e` (2026-12-05); llama.cpp's own README is
-[docs/llama.cpp-README.md](docs/llama.cpp-README.md). Version **v0.6.0** (2026-12-11). Changes: [CHANGELOG.md](CHANGELOG.md).
+[docs/llama.cpp-README.md](docs/llama.cpp-README.md). Version **v0.6.1** (2026-12-11). Changes: [CHANGELOG.md](CHANGELOG.md).
 
 ## Speed and quality at a glance
 
@@ -39,6 +39,25 @@ fit, same MTP head): 2.9× decode (76.4 tok/s), 16k first token 3.4 vs 24.7 s.
 CPUs: i5-14600KF (5090 rows), i5-12400F (5070 Ti rows), i7-1360P (laptop). Full tables, prompt times and older comparisons with llama.cpp:
 [docs/results.md](docs/results.md).
 
+### Qwen4-35B-A3B by card and RAM
+
+One PC (i5-12400F, DDR4, PCIe 4.0 NVMe, RTX 5070 Ti), booted with 64, 32 or 16 GB of RAM. "8 GB" is the same card with
+memory held so that 7.8 GB is free, as on an idle 8 GB card. A real 8 GB card (RTX 5050 / 5060 / 5070 laptop) has a smaller
+GPU and slower memory, so expect lower numbers there, on every engine. unsloth UD-Q4_K_XL (36 GB) with MTP, one user, greedy,
+cold start; same file on every engine, each with its own recommended settings; measured 2026-12-09 to 12-11.
+
+| Card + RAM | tandem.cpp v0.6.1 | Strata v0.2.28 | llama.cpp `0a069810e` | First token, 16k prompt |
+|---|---|---|---|---|
+| 16 GB + 64 GB | 219 | **237** | 76 | 3.4 / **2.8** / 25 s |
+| 16 GB + 32 GB | 213 | **238** | 76 | 3.5 / **2.9** / 24 s |
+| 16 GB + 16 GB | **190** | 100 | 96 | 8.4 / 4.3–8.7 / 18 s |
+| 8 GB + 32 GB | 91 | **114** | 50 | **5.8** / 6.1 / 43 s |
+| 8 GB + 16 GB | **67** | 18 | 36 | **8.0** / 63–74 / 334 s |
+
+Decode tok/s; first token in the same order (tandem.cpp / Strata / llama.cpp). 38–40 of 40 answers correct on every cell.
+While the model's working set fits in RAM, Strata is faster (8–25%); once it doesn't, tandem.cpp is: 1.9× at 16 + 16 GB,
+3.7× at 8 + 16 GB. llama.cpp keeps as many experts on the GPU as fit (`--n-cpu-moe`), with the same MTP head.
+
 For a big card serving many concurrent streams, use [Tandem-vLLM](https://github.com/ewhacc/tandem) instead.
 
 ## What's new in v0.6.0 (2026-12-11)
@@ -47,7 +66,7 @@ For a big card serving many concurrent streams, use [Tandem-vLLM](https://github
   v0.5.3's base): clone and build, no patch step. What llama.cpp added since then comes with it, Qwen4 included. The patch
   releases v0.3.0–v0.5.3 stay in this repository's history.
 - **Qwen4-35B-A3B**: `python3 tandem-run.py --model qwen4-35b` (unsloth UD-Q4_K_XL with its MTP head). 16 GB card: 219 tok/s,
-  2.9× llama.cpp; with 16 GB of RAM, where the 36 GB file no longer fits, 166 tok/s (llama.cpp 96).
+  2.9× llama.cpp; with 16 GB of RAM, where the 36 GB file no longer fits, 190 tok/s (Strata 100; llama.cpp 96 on 2026-12-06).
 - **Windows builds** (MSVC + CUDA, the same cmake commands), measured on one laptop (RTX 3050 4 GB). `tandem-run.py` is still
   Linux only.
 - Speed on the other models is unchanged (within ±2% of v0.5.3, see above).

@@ -3,6 +3,15 @@
 Each release's notes as they were written then; numbers are from that release's build and date. Current numbers are in the
 [README](README.md), older comparison tables in [docs/results.md](docs/results.md).
 
+## v0.6.1 (2026-12-11)
+
+- **Fix: long prompts failed on 8 GB cards.** With a small expert cache (about 2 GB), lending cache slots to the prompt's
+  compute buffers came up a few MiB short and switched itself off, so prompts of several thousand tokens failed with "failed to
+  allocate compute pp buffers". Each cache group now keeps fewer slots during prompts when needed (`LLAMA_MOE_LEND_KEEP` still
+  sets it by hand). Qwen4-35B, 8 GB card: 16k-token prompts start in 5.8 s (32 GB of RAM) and 8.0 s (16 GB). Other setups
+  are unchanged (16 GB card + 64 GB: 218.6 / 217.2 vs v0.6.0 219.5 / 218.2, the same lending).
+- README: Qwen4-35B-A3B by card and RAM (16 / 8 GB cards, 64 / 32 / 16 GB of RAM) against Strata and llama.cpp.
+
 ## v0.6.0 (2026-12-11)
 
 - **A full fork of llama.cpp** instead of a patch, based on `0a069810e` (2026-12-05). Where llama.cpp built the same thing since
@@ -10,7 +19,7 @@ Each release's notes as they were written then; numbers are from that release's 
   took its version; our expert cache, layer-at-a-time prompts, MTP and server changes are ported on top. Decode within ±2% of
   v0.5.3 on a 16 GB card with 64 and 32 GB, an RTX 5090 with 128 GB, and an RX 7900 XTX.
 - **Qwen4-35B-A3B** with launcher entries (`qwen4-35b`, `qwen4-35b-iq4xs`): MTP head with 3 drafts, the 11 GB n-gram table read
-  on demand. 16 GB card + 64 GB: 218.7 tok/s (llama.cpp 76.4, Strata v0.2.28 238.3); with 16 GB of RAM: 165.6 (llama.cpp 95.7).
+  on demand. 16 GB card + 64 GB: 218.7 tok/s (llama.cpp 76.4, Strata v0.2.28 238.3); with 16 GB of RAM: 190.1 (Strata 99.7, 2026-12-11; llama.cpp 95.7 on 2026-12-06).
 - **Windows build** (MSVC + CUDA): RAM size from the Windows API, Windows power throttling turned off for our threads
   (`LLAMA_MOE_WIN_ECOQOS=1` keeps it), P-core pinning opt-in (`LLAMA_MOE_CPU_PIN=1`). RTX 3050 Laptop 4 GB with 32 GB:
   12.3–12.4 tok/s on Qwen4-35B.

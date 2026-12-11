@@ -3,6 +3,57 @@
 The [README](../README.md)'s headline table is re-measured on every release. The tables here are history: each says which build
 and date it comes from, and they are re-run only when a release changes what they measure.
 
+## v0.6.0 rows (2026-12-06 to 12-11)
+
+RTX 5070 Ti 16 GB, i5-12400F, DDR4, PCIe 4.0 NVMe; the 32 GB and 16 GB rows are the same PC booted with less RAM. One user,
+greedy, cold start, 40 questions (W1) plus 6k- and 16k-token prompts (W4). Same model file and MTP head on every engine.
+
+**Qwen4-35B-A3B UD-Q4_K_XL (36 GB) + MTP, 64 GB RAM** (2026-12-09, v0.6.0; llama.cpp `0a069810e` with as many experts on the
+GPU as fit, `--n-cpu-moe 24`, the same MTP head; Strata v0.2.28 with its own setup and MTP runtime):
+
+| Engine | decode tok/s | first token 6k / 16k | decode at 6k / 16k | correct |
+|---|---|---|---|---|
+| tandem.cpp (cache 10.1 GB) | 218.7 / 218.9 | 1.38 / 3.38 s | 159–170 / 161–164 | 39, 38 / 40 |
+| Strata v0.2.28 | **238.3** | 1.35 / **2.81 s** | 147 / 155 | 39 / 40 |
+| llama.cpp `0a069810e` | 76.4 | 8.96 / 24.7 s | 61 / 63 | 38 / 40 |
+
+Re-run 2026-12-11 with Strata's newer engine (0.1.77): tandem.cpp 220.0 / 218.9, Strata **235.6 / 236.9**. Smaller GPU caches,
+same PC (2026-12-06, rebase build): at 7 GB tandem.cpp 177.5, Strata **203.7**; at 3 GB 110.8 vs **134.6**.
+
+**Qwen4-35B-A3B, 16 GB RAM** (the 36 GB file is bigger than RAM + VRAM). Same day against Strata (2026-12-11, v0.6.0;
+Strata v0.2.28, engine 0.1.77, its setup rerun at 16 GB; order tandem, Strata, Strata, tandem):
+
+| Engine | decode tok/s | first token 6k / 16k | decode at 6k / 16k | correct |
+|---|---|---|---|---|
+| tandem.cpp v0.6.0 (`tandem-run.py` settings) | **185.8 / 194.4** | 3.4 / 8.2–8.6 s | 126–134 / 114–136 | 38, 39 / 40 |
+| Strata v0.2.28 (MTP auto, its setup's choice) | 97.4 / 102.0 | 4.3–5.1 / 4.3–8.7 s | 47–52 / 60–90 | 39, 38 / 40 |
+| Strata v0.2.28, MTP forced on | 99.6 | 8.3 / 6.8 s | 31 / 30 | 39 / 40 |
+
+Smaller GPU caches against llama.cpp `0a069810e` (2026-12-06, rebase build before v0.6.0):
+
+| GPU cache | tandem.cpp | llama.cpp `0a069810e` | first token 16k (ours vs llama.cpp) |
+|---|---|---|---|
+| auto (full card) | **165.6** | 95.7 | **7.0** vs 17.7 s |
+| 7 GB | **160.0** | 79.8 | 7.4 vs 22.7 s |
+| 3 GB | **98.1** | 64.9 | 33 vs 32 s |
+
+tandem.cpp here evicts by use count (`LLAMA_MOE_VRAM_FREQ`, which `tandem-run.py` sets for this model); with plain LRU it
+gives 143.0 at 7 GB and 80.7 at 3 GB. All cells 38–39 / 40.
+
+**Qwen3.8-Flash-Next IQ3_S (78 GiB) + MTP, 32 GB RAM** (2026-12-09; the model is 2.5× RAM; order v0.5.3, v0.6.0, Strata,
+Strata, v0.6.0, v0.5.3):
+
+| Engine | decode tok/s | first token 6k / 16k | decode at 6k / 16k |
+|---|---|---|---|
+| tandem.cpp v0.6.0 | **50.9 / 47.6** | **10–12 / 16–21 s** | 61–68 / 65–71 |
+| tandem.cpp v0.5.3 | 50.4 / 48.6 | 10–11 / 18–24 s | |
+| Strata v0.2.28 (its setup picked `--mmap-experts` at 32 GB) | 30.6 / 31.4 | 23 / 45–46 s | 18–19 / 26 |
+
+All 39 / 40. tandem.cpp's GPU cache 8.2 GB, hit rate 63.4–63.7%.
+
+**Laptop, Windows** (2026-12-09, v0.6.0, LG gram: RTX 3050 Laptop 4 GB, i7-1360P, 32 GB): Qwen4-35B-A3B UD-Q4_K_XL
+12.3–12.4 tok/s, 38–39 / 40. Strata does not run there.
+
 ## Same-day comparison with the current Strata and Maya releases (2026-11-22/23)
 
 Same PC, same day, same model files on every engine, cold start (page cache dropped before every cell), greedy, 20k context,

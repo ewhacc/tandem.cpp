@@ -5853,7 +5853,12 @@ struct llama_moe_cache::impl {
         // LLAMA_MOE_LEND_KEEP=<slots>: each lending group keeps at least this many slots (default 8 tokens' worth); layer-major
         // prompts on small cards lend nearly the whole cache to the compute buffers and the staging of one layer
         const char * lk = getenv("LLAMA_MOE_LEND_KEEP");
-        const int32_t lend_keep_min = lk ? std::max(1, atoi(lk)) : (int32_t) n_expert_used*8;
+        // a small cache (8 GB card, ~2 GB of slots) may fall a few MiB short at 8 tokens' worth: halve what each group keeps (down to
+        // one token's worth) before giving up, else the prompt batches' compute buffers find no room and long prompts fail (2026-12-11)
+        int32_t lend_keep_min = lk ? std::max(1, atoi(lk)) : (int32_t) n_expert_used*8;
+        const int32_t lend_keep_floor = lk ? lend_keep_min : std::max<int32_t>(1, (int32_t) n_expert_used);
+        size_t covered = 0;
+        for (;;) {
         std::vector<std::pair<size_t, int32_t>> by_size;
         for (size_t ig = 0; ig < groups.size(); ++ig) {
             size_t gb = 0;
@@ -5870,8 +5875,9 @@ struct llama_moe_cache::impl {
             sel.push_back(ig);
         }
         // greedy, the largest group first: each lends what is still needed (plus two chunks per bank of rounding), keeping at least
-        // 8 tokens' worth of slots, until the whole chunks lent cover the bytes
-        size_t covered = 0;
+        // lend_keep_min slots, until the whole chunks lent cover the bytes
+        covered = 0;
+        lend_grps.clear();
         for (int32_t ig : sel) {
             if (covered >= flex_bytes) {
                 break;
@@ -5898,13 +5904,22 @@ struct llama_moe_cache::impl {
                 const size_t a1 = GGML_PAD(a, chunk), b1 = b/chunk*chunk;
                 covered += b1 > a1 ? b1 - a1 : 0;
             }
-            LLAMA_LOG_INFO("%s: slot lending: group %d lends slots %d-%d of %d\n", __func__, ig, lg.keep, g.n_slots - 1, g.n_slots);
             lend_grps.push_back(std::move(lg));
+        }
+        if (covered >= flex_bytes || lend_keep_min <= lend_keep_floor) {
+            break;
+        }
+        LLAMA_LOG_INFO("%s: slot lending: %.0f of %.0f MiB keeping %d slots per group; trying %d\n", __func__,
+            covered/1048576.0, flex_bytes/1048576.0, lend_keep_min, std::max(lend_keep_floor, lend_keep_min/2));
+        lend_keep_min = std::max(lend_keep_floor, lend_keep_min/2);
         }
         if (covered < flex_bytes) {
             LLAMA_LOG_WARN("%s: slot lending: only %.0f of %.0f MiB can be lent, off\n", __func__, covered/1048576.0, flex_bytes/1048576.0);
             lend_grps.clear();
             return;
+        }
+        for (const lend_grp & lg : lend_grps) {
+            LLAMA_LOG_INFO("%s: slot lending: group %d lends slots %d-%d of %d\n", __func__, lg.ig, lg.keep, groups[lg.ig].n_slots - 1, groups[lg.ig].n_slots);
         }
         lend_ig = lend_grps[0].ig;
         lend_bytes = covered;
