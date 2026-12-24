@@ -306,6 +306,65 @@ struct backend_consts {
     }
 };
 
+// A looped layer selects different experts on each pass. Model that with a host
+// weight whose copy callback supplies a different value at each use.
+static test_result test_looped_host_weights(ggml_backend_t gpu, ggml_backend_t cpu) {
+    constexpr int ne = 4096;
+    constexpr size_t graph_size = 32;
+    backend_consts inputs({ gpu, cpu }, ne);
+    if (ggml_backend_supports_buft(gpu, ggml_backend_buffer_get_type(inputs.bufs[1].get()))) {
+        return skip("backend reads host weights directly");
+    }
+    ggml_backend_buffer_set_usage(inputs.bufs[1].get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+
+    size_t one_pass = 0;
+    for (int passes : { 1, 3 }) {
+        const size_t mem_size = graph_size*ggml_tensor_overhead() + ggml_graph_overhead_custom(graph_size, false);
+        ggml_context_ptr ctx(ggml_init({ mem_size, nullptr, true }));
+        auto sched = create_test_scheduler({ gpu, cpu }, graph_size, false);
+        int copies = 0;
+        ggml_backend_sched_set_copy_callback(sched.get(), [](ggml_backend_t backend, const ggml_tensor *,
+                ggml_tensor * dst, ggml_cgraph *, void * data) {
+            ggml_backend_synchronize(backend);
+            int & count = *static_cast<int *>(data);
+            std::vector<float> values(ggml_nelements(dst), float(++count));
+            ggml_backend_tensor_set(dst, values.data(), 0, ggml_nbytes(dst));
+            return true;
+        }, &copies);
+
+        helper_graph g(ctx.get(), graph_size);
+        auto * cur = g.add(ggml_add(ctx.get(), inputs.zero[0], inputs.zero[0]), 0);
+        for (int pass = 0; pass < passes; ++pass) {
+            for (auto * weight : { inputs.zero[1], inputs.one[1] }) {
+                cur = g.add(ggml_add(ctx.get(), cur, weight), 0);
+            }
+        }
+        ggml_set_output(cur);
+        for (auto * node : g.nodes) {
+            if (!backend_supports_op(gpu, node)) {
+                return skip("backend does not support ADD");
+            }
+            ggml_backend_sched_set_tensor_backend(sched.get(), node, gpu);
+        }
+        if (!ggml_backend_sched_alloc_graph(sched.get(), g.gf) ||
+                ggml_backend_sched_graph_compute(sched.get(), g.gf) != GGML_STATUS_SUCCESS) {
+            return fail("failed to compute the graph");
+        }
+        const size_t bytes = ggml_backend_sched_get_buffer_size(sched.get(), gpu);
+        if (passes == 1) {
+            one_pass = bytes;
+        }
+        float value;
+        ggml_backend_tensor_get(cur, &value, 0, sizeof(value));
+        const int expected = 2*passes;
+        if (copies != expected || value != float(expected*(expected + 1)/2) || bytes > one_pass) {
+            return fail("%d passes: %d copies, sum %g, buffer %zu bytes (one pass %zu)",
+                    passes, copies, (double) value, bytes, one_pass);
+        }
+    }
+    return TEST_OK;
+}
+
 // TODO add tests for the auto-assign logic of nodes to backends of the scheduler. Possible tests:
 // - test of CPU backend with any other backend. Expectation is that GEMM-nodes (usually the first accelerated components) are assigned to the non-CPU backend
 // - test of the property that tensor location influences backend assignment.
@@ -1078,6 +1137,9 @@ int main(int argc, char ** argv) {
     for (size_t b_id = 0; b_id < n_non_cpu_backends; b_id++) {
         ggml_backend_t backend      = backend_ptrs[b_id];
         const char *   name_backend = ggml_backend_name(backend);
+
+        case_begin("test_looped_host_weights             %-8s", name_backend);
+        case_end(test_looped_host_weights(backend, cpu));
 
         for (bool use_device_host_buft : { false, true }) {
             // without a host buffer type this case is a duplicate of the pageable one

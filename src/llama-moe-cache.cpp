@@ -4,6 +4,7 @@
 
 #include "llama-impl.h"
 #include "llama-model.h"
+#include "models/models.h"
 
 #include "ggml-cpp.h"
 #include "ggml-cpu.h"
@@ -1844,12 +1845,16 @@ static bool llama_moe_cache_has_hot(const llama_model & model) {
     return false;
 }
 
-static size_t llama_moe_cache_n_layers(const llama_model & model) {
-    return model.layers.size()*(llama_moe_cache_has_hot(model) ? 2 : 1);
+// Inkling's extra cache slots share the core weights. Only the physical layers own experts.
+static size_t llama_moe_cache_n_model_layers(const llama_model & model) {
+    if (model.arch == LLM_ARCH_INKLING2_LOOP) {
+        return static_cast<const llama_model_inkling2_loop &>(model).n_layer_phys();
+    }
+    return model.layers.size();
 }
 
 static std::vector<ggml_tensor *> llama_moe_cache_experts_of(const llama_model & model, size_t il) {
-    const size_t n = model.layers.size();
+    const size_t n = llama_moe_cache_n_model_layers(model);
     if (il < n) {
         return llama_moe_cache_layer_experts(model.layers[il]);
     }
@@ -3012,9 +3017,8 @@ struct llama_moe_cache::impl {
 
     impl(const llama_model & model, bool no_alloc, const std::vector<ggml_backend_t> & backends, const std::vector<ggml_backend_buffer_type_t> & bufts, size_t size,
             const std::map<ggml_backend_dev_t, size_t> & dev_budget, size_t flex_size_req = 0, size_t flex_extra_req = 0, size_t flex_need_req = 0) :
-            n_expert_used(model.hparams.n_expert_used_max()), layers(llama_moe_cache_n_layers(model)) {
-        n_model_layers = (int32_t) model.layers.size();
-        has_hot = llama_moe_cache_has_hot(model);
+            n_expert_used(model.hparams.n_expert_used_max()), has_hot(llama_moe_cache_has_hot(model)),
+            n_model_layers((int32_t) llama_moe_cache_n_model_layers(model)), layers(n_model_layers*(has_hot ? 2 : 1)) {
         for (size_t i = 0; i < backends.size(); ++i) {
             const auto dev_type = ggml_backend_dev_type(ggml_backend_get_device(backends[i]));
             if (dev_type == GGML_BACKEND_DEVICE_TYPE_GPU || dev_type == GGML_BACKEND_DEVICE_TYPE_IGPU) {
@@ -3039,7 +3043,7 @@ struct llama_moe_cache::impl {
             if (experts.empty() || !std::all_of(experts.begin(), experts.end(), llama_moe_cache_is_host_weight)) {
                 continue;
             }
-            const auto it_dev = std::find_if(devices.begin(), devices.end(), [&](const device & d) { return ggml_backend_get_device(d.backend) == model.dev_layer(il % model.layers.size()); });
+            const auto it_dev = std::find_if(devices.begin(), devices.end(), [&](const device & d) { return ggml_backend_get_device(d.backend) == model.dev_layer(il % n_model_layers); });
             if (it_dev == devices.end()) {
                 continue;
             }
@@ -9004,8 +9008,9 @@ void llama_moe_cache::set_lookahead_layer(int32_t il, ggml_tensor * pred) const 
 // large-batch expert chunks
 
 llama_moe_chunks::llama_moe_chunks(const llama_model & model, const std::vector<ggml_backend_t> & backends, int32_t n, bool any_backend) {
+    const size_t n_layers = llama_moe_cache_n_model_layers(model);
     ggml_init_params params = {
-        /*.mem_size   =*/ model.layers.size()*8*n*ggml_tensor_overhead(),
+        /*.mem_size   =*/ n_layers*8*n*ggml_tensor_overhead(),
         /*.mem_buffer =*/ nullptr,
         /*.no_alloc   =*/ true,
     };
@@ -9031,7 +9036,7 @@ llama_moe_chunks::llama_moe_chunks(const llama_model & model, const std::vector<
         return ok;
     };
     size_t n_w = 0, n_skip = 0;
-    for (size_t il = 0; il < model.layers.size(); ++il) {
+    for (size_t il = 0; il < n_layers; ++il) {
         const auto it_be = std::find_if(backends.begin(), backends.end(), [&](ggml_backend_t b) { return ggml_backend_get_device(b) == model.dev_layer(il); });
         if (it_be == backends.end() || ggml_backend_dev_type(model.dev_layer(il)) == GGML_BACKEND_DEVICE_TYPE_CPU) {
             continue;
