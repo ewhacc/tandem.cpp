@@ -423,7 +423,7 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
             LLM_FFN_SITU, true,
             hparams.expert_weights_scale,
             LLAMA_EXPERT_GATING_FUNC_TYPE_SIGMOID,
-            il,
+            ip, // the expert cache is shared by all passes of this physical layer
             nullptr,
             layer.ffn_gate_up_exps);
 
