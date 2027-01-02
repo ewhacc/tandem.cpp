@@ -652,6 +652,7 @@ struct llama_layer {
     struct ggml_tensor * hc_ffn_mix          = nullptr;
     struct ggml_tensor * hc_ffn_read         = nullptr;
     struct ggml_tensor * hc_ffn_write        = nullptr;
+    struct ggml_tensor * hc_moe_read         = nullptr;
     struct ggml_tensor * attn_pass_lora_down = nullptr;
     struct ggml_tensor * attn_pass_lora_up   = nullptr;
     struct ggml_tensor * attn_pass_gate      = nullptr;
@@ -926,6 +927,7 @@ struct llama_model {
     struct ggml_tensor * hc_head_fn    = nullptr;
     struct ggml_tensor * hc_head_base  = nullptr;
     struct ggml_tensor * hc_head_scale = nullptr;
+    struct ggml_tensor * hc_head_read  = nullptr;
 
     // classifier
     struct ggml_tensor * cls       = nullptr;
@@ -1092,6 +1094,19 @@ struct llama_model {
 
     llama_memory_i * create_memory(const llama_memory_params & params, const llama_cparams & cparams) const;
 
+    // the layers kept by each part of the default memory
+    struct memory_layers {
+        llama_memory_i::layer_filter_cb attn;  // attention KV cache
+        llama_memory_i::layer_filter_cb recr;  // recurrent state of hybrid models
+        llama_memory_i::layer_filter_cb idx;   // indexer key cache of hybrid models, with use_idx
+        llama_memory_i::layer_reuse_cb  reuse; // layers that read the KV cache of another layer
+        llama_memory_i::layer_share_cb  share; // layers that read the KV cache of cparams.ctx_other
+
+        bool use_idx = false; // hybrid models: llama_memory_hybrid_idx, also when idx is null
+    };
+
+    virtual memory_layers get_memory_layers(const llama_memory_params & params, const llama_cparams & cparams) const;
+
     // graph size budget: max graph nodes per model tensor
     virtual uint32_t graph_nodes_per_tensor() const { return 8; }
 
@@ -1114,6 +1129,9 @@ struct llama_model {
     virtual void post_arch_tensors(llama_model_loader &) {}
 
 protected:
+    // attention and recurrent layers of the trunk of a hybrid model, without the NextN block
+    memory_layers get_memory_layers_trunk() const;
+
     llama_model_params params;
 
     struct impl;
