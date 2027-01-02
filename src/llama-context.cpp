@@ -5581,7 +5581,7 @@ void llama_context::stream_bounce(size_t n_jobs, const std::function<void(size_t
 #if !defined(_WIN32)
                 else
                 while (got < p.len) {
-                    const ssize_t r = pread(p.fd, ring + (size_t) h*half + p.off + got, p.len - got, (off_t) (p.a0 + got));
+                    const int64_t r = llama_pread_direct(p.fd, ring + (size_t) h*half + p.off + got, p.len - got, p.a0 + got);
                     if (r <= 0) {
                         break;
                     }

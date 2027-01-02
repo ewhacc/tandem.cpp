@@ -3,6 +3,20 @@
 Each release's notes as they were written then; numbers are from that release's build and date. Current numbers are in the
 [README](README.md), older comparison tables in [docs/results.md](docs/results.md).
 
+## v0.8.1 (not released yet)
+
+Fixes only; speed and settings are those of v0.8.0.
+
+- **NVIDIA: a crash ("illegal memory access") at the start of a prompt** was possible while the expert cache lends VRAM to the prompt. Seen on a card on
+  PCIe 4.0 x4 with a development build; v0.8.0 has the same code.
+- **Qwen4 with layers on the CPU** (`-ngl` below the layer count) crashed at the start.
+- **A cache too small for one token's experts** could crash at the start when the RAM is filled with experts.
+- **Linux: the CPU threads follow the CPU limit of a container or service** (`docker --cpus`, systemd `CPUQuota=`). Before, they started
+  one thread per core whatever the limit ([#15](https://github.com/ewhacc/tandem.cpp/issues/15)).
+- **Linux: SSD reads the kernel refuses for the graphics driver's memory** now go through ordinary memory. Before, they fell back to the mapped file without a
+  message (the idea is from pumasight, [#15](https://github.com/ewhacc/tandem.cpp/issues/15)).
+- A crash no longer writes the pinned expert memory, often tens of GB, to a core dump.
+
 ## v0.8.0 (2026-12-29)
 
 The Qwen4 release: faster decode and prompts on every card we tested. Numbers are Qwen4-35B-A3B UD-Q4_K_XL unless they name another model; full

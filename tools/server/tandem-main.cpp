@@ -12,6 +12,7 @@
 
 #include "ggml-backend.h"
 #include "gguf.h"
+#include "../../src/llama-moe-cache.h"
 
 #include <algorithm>
 #include <cstdio>
@@ -461,7 +462,7 @@ static tandem_plan make_plan(const tandem_args & a) {
         gpu_name = gpu_name.empty() ? "CUDA0" : gpu_name;
     }
     const double ram = getenv("TANDEM_ASSUME_RAM_GIB") ? atof(getenv("TANDEM_ASSUME_RAM_GIB")) : ram_gib();
-    const int cores = getenv("TANDEM_ASSUME_CORES") ? atoi(getenv("TANDEM_ASSUME_CORES")) : physical_cores();
+    const int cores = getenv("TANDEM_ASSUME_CORES") ? atoi(getenv("TANDEM_ASSUME_CORES")) : llama_moe_cpu_limit(physical_cores());
     // Qwen4-35B-A3B by its shape (Qwen3.8 has the same architecture and n-gram table, but 512 experts and width 2560): the
     // launcher's Qwen4 rules were measured on it
     const bool qwen4 = h.arch == "qwen4exp" && h.experts == 256 && h.n_embd == 2048;
@@ -477,6 +478,12 @@ static tandem_plan make_plan(const tandem_args & a) {
     if (!is_moe) {
         p.note("(no defaults)", "not a MoE model: tandem.cpp only changes how experts are placed");
         return p;
+    }
+
+    // a CPU limit (systemd CPUQuota=, docker --cpus): llama.cpp counts the CPUs, and its busy threads use the limit up (issue #15)
+    if (!getenv("TANDEM_ASSUME_CORES") && cores < physical_cores() && !a.has({"-t", "--threads"})) {
+        snprintf(buf, sizeof(buf), "this process may use %d cores' worth of CPU time (cgroup limit)", cores);
+        p.flag({"-t", std::to_string(cores)}, buf);
     }
 
     // speculative decoding: a draft the user gave (-md), or an MTP head / EAGLE3 draft found next to the model

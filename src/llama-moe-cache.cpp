@@ -1367,7 +1367,7 @@ struct moe_arena {
             }
             size_t got = 0;
             while (got < c.n) {
-                const ssize_t r = pread(c.fd, c.dst + got, c.n - got, (off_t) (c.off + got));
+                const int64_t r = llama_pread_direct(c.fd, c.dst + got, c.n - got, c.off + got);
                 if (r <= 0) {
                     break;
                 }
@@ -2375,7 +2375,7 @@ struct llama_moe_cache::impl {
     }
     // default: one less than the physical cores this process may run on (LLAMA_MOE_CPU_THREADS overrides); was hardware threads
     // / 2 - 1, which halved CPUs without SMT (Core Ultra, E-cores) and ignored a container's cpuset
-    int     n_threads = std::max(1, moe_physical_cores() - 1);
+    int     n_threads = std::max(1, llama_moe_cpu_limit(moe_physical_cores()) - 1);
     int64_t n_embd = 0;
     ggml_backend_ptr cpu_backend;
     std::unordered_map<const ggml_tensor *, int32_t> layer_of_out; // cpu_out -> layer
@@ -3583,6 +3583,7 @@ struct llama_moe_cache::impl {
             if (g.n_slots < n_expert_used) {
                 LLAMA_LOG_WARN("%s: MoE cache budget is too small for %zu layers, they are not cached\n", __func__, g.layers.size());
                 g.n_slots = 0;
+                g.lru.slot_map.assign(layers.size(), nullptr);   // read for every layer, e.g. when the RAM's share is filled at start
                 continue;
             }
             g.lru.init(layers.size(), n_expert, g.n_slots);
@@ -4588,6 +4589,9 @@ struct llama_moe_cache::impl {
                 std::string l; std::getline(f, l);
                 const int core = atoi(l.c_str());
                 (seen.insert(core).second ? res : second).push_back(c);
+            }
+            if (llama_moe_cpu_limit((int) CPU_COUNT(&set)) < (int) CPU_COUNT(&set)) {
+                return {};   // fewer cores' worth of time than CPUs: n_threads, unpinned
             }
             res.insert(res.end(), second.begin(), second.end());
             pin_hybrid = res.size() >= 2;

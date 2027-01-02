@@ -1585,6 +1585,9 @@ static void ggml_cuda_vmm_split(ggml_backend_cuda_vmm_buffer_context * ctx, size
     ctx->large = large;
     GGML_ASSERT(ok && "VMM buffer: a split allocation could not be mapped again");
     CUDA_CHECK(cudaMemcpy(p, tmp.data(), tmp.size(), cudaMemcpyHostToDevice));
+    // from pageable memory the call returns when the data is staged, not when it has arrived; the caller unmaps some of these chunks next (5060 Ti at
+    // PCIe 4.0 x4, 2027-01-02: every second run died with an illegal memory access at a prompt's start)
+    CUDA_CHECK(cudaDeviceSynchronize());
 }
 
 static void ggml_cuda_vmm_unmap_chunks(ggml_backend_cuda_vmm_buffer_context * ctx, size_t c0, size_t c1) {
@@ -2227,6 +2230,10 @@ static void * ggml_cuda_host_anon_malloc(size_t size) {
     if (raw + huge > p) {
         munmap(p + n, raw + huge - p);
     }
+#ifdef MADV_DONTDUMP
+    // not in a core dump: a crash with ~100 GB of experts here made the crash handler (apport) copy them into the last free RAM
+    madvise(p, n, MADV_DONTDUMP);
+#endif
     // huge pages only with room to spare: their faults reclaim and compact when memory is short
     size_t avail = 0;
     if (FILE * f = fopen("/proc/meminfo", "r")) {

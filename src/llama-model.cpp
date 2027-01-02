@@ -2580,7 +2580,8 @@ void llama_model_base::load_tensors_hc_fold() {
         if (t == nullptr) {
             continue;
         }
-        if (t->type != GGML_TYPE_BF16 && t->type != GGML_TYPE_F32) {
+        // a tensor in the file's own mapping (layers on the CPU) is read-only: writing to it crashed at the start, 2027-01-01
+        if ((t->type != GGML_TYPE_BF16 && t->type != GGML_TYPE_F32) || (t->buffer && strcmp(ggml_backend_buffer_name(t->buffer), "CPU_Mapped") == 0)) {
             n_skip++;
             continue;
         }
@@ -2603,7 +2604,7 @@ void llama_model_base::load_tensors_hc_fold() {
         hc_scale_folded.insert(t);
         n_done++;
     }
-    LLAMA_LOG_INFO("%s: folded 1/%u into %zu hyper-connection down projections (%zu left as they are: not BF16/F32)\n",
+    LLAMA_LOG_INFO("%s: folded 1/%u into %zu hyper-connection down projections (%zu left as they are: not BF16/F32, or in the mapped file)\n",
         __func__, hc, n_done, n_skip);
 }
 

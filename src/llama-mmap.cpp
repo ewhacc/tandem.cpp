@@ -9,6 +9,7 @@
 #include <stdexcept>
 #include <cerrno>
 #include <algorithm>
+#include <atomic>
 
 #ifdef __has_include
     #if __has_include(<unistd.h>)
@@ -1231,6 +1232,32 @@ bool llama_mapped_reader::find(const void * addr, size_t size, int & file, uint6
     return lookup() && file >= 0;
 }
 
+#if !defined(_WIN32)
+// pread on an O_DIRECT file. Linux refuses direct reads into some memory of graphics drivers (EFAULT): then into ordinary memory and copied
+// (after pumasight's workaround for llama.cpp's MoE cache, tandem.cpp issue 15)
+int64_t llama_pread_direct(int fd, void * dst, size_t size, uint64_t offs) {
+    const ssize_t n = pread(fd, dst, size, (off_t) offs);
+    if (n >= 0 || errno != EFAULT) {
+        return n;
+    }
+    static constexpr size_t n_buf = 2u << 20;
+    thread_local std::unique_ptr<void, void (*)(void *)> buf(aligned_alloc(4096, n_buf), free);
+    if (!buf) {
+        errno = EFAULT;
+        return -1;
+    }
+    const ssize_t m = pread(fd, buf.get(), std::min(size, n_buf), (off_t) offs);
+    if (m > 0) {
+        memcpy(dst, buf.get(), (size_t) m);
+        static std::atomic<bool> told{false};
+        if (!told.exchange(true)) {
+            LLAMA_LOG_WARN("llama_mmap: direct reads into the graphics driver's memory are refused here: the experts are read through ordinary memory\n");
+        }
+    }
+    return m;
+}
+#endif
+
 size_t llama_mapped_reader::read(int file, uint64_t offs, size_t size, void * dst) const {
     size_t got = 0;
 #if defined(_WIN32)
@@ -1258,7 +1285,7 @@ size_t llama_mapped_reader::read(int file, uint64_t offs, size_t size, void * ds
     }
 #elif defined(__linux__)
     while (got < size) {
-        const ssize_t n = pread(pimpl->files[file], (char *) dst + got, size - got, (off_t) (offs + got));
+        const int64_t n = llama_pread_direct(pimpl->files[file], (char *) dst + got, size - got, offs + got);
         if (n <= 0) {
             break;
         }

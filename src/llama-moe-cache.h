@@ -4,6 +4,7 @@
 #include "ggml-cpp.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <fstream>
 #include <map>
@@ -88,6 +89,55 @@ inline size_t llama_moe_ram_limit(const std::string & root = "") {
     }
 #endif
     return lim;
+}
+
+// n CPU cores, or fewer: the CPU limit of this process's cgroup or one above it (v2 cpu.max, v1 cpu.cfs_quota_us; systemd CPUQuota=, docker --cpus),
+// rounded up. With more busy threads than that the kernel stops all of them for part of every 100 ms. root: a folder in place of / (test)
+inline int llama_moe_cpu_limit(int n, const std::string & root = "") {
+#ifdef __linux__
+    const auto cap = [&n](double quota, double period) {
+        if (quota > 0.0 && period > 0.0) {
+            n = std::max(1, std::min(n, (int) std::ceil(quota/period - 0.01)));
+        }
+    };
+    std::ifstream cg(root + "/proc/self/cgroup");
+    std::string line;
+    while (std::getline(cg, line)) {
+        const size_t c1 = line.find(':');
+        const size_t c2 = c1 == std::string::npos ? std::string::npos : line.find(':', c1 + 1);
+        if (c2 == std::string::npos) {
+            continue;
+        }
+        const std::string ctrl = "," + line.substr(c1 + 1, c2 - c1 - 1) + ",";
+        std::string path = line.substr(c2 + 1);
+        const bool v2 = line.rfind("0::", 0) == 0;
+        if (!v2 && ctrl.find(",cpu,") == std::string::npos) {
+            continue;
+        }
+        const std::string base = root + (v2 ? "/sys/fs/cgroup" : "/sys/fs/cgroup/cpu");
+        const auto read = [&](const std::string & dir) {
+            double q = 0.0, p = 0.0;
+            if (v2) {
+                std::ifstream f(dir + "/cpu.max");      // "max 100000" or "350000 100000"
+                if (f >> q >> p) {
+                    cap(q, p);
+                }
+            } else {
+                std::ifstream fq(dir + "/cpu.cfs_quota_us"), fp(dir + "/cpu.cfs_period_us");   // -1: no limit
+                if (fq >> q && fp >> p) {
+                    cap(q, p);
+                }
+            }
+        };
+        for (; !path.empty() && path != "/"; path = path.substr(0, path.rfind('/'))) {
+            read(base + path);
+        }
+        read(base);
+    }
+#else
+    (void) root;
+#endif
+    return n;
 }
 
 // keeps the most recently used experts of host-resident MoE layers in a device buffer

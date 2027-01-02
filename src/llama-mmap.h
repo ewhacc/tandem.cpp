@@ -90,6 +90,11 @@ using llama_memory_ranges = std::vector<llama_memory_range>;
 void llama_prefetch(llama_memory_ranges mr);
 
 // reads ranges of file mappings from their files, past the page cache (O_DIRECT / FILE_FLAG_NO_BUFFERING), from any number of threads
+#if !defined(_WIN32)
+// pread from a file opened with O_DIRECT; through ordinary memory where the kernel refuses dst (EFAULT)
+int64_t llama_pread_direct(int fd, void * dst, size_t size, uint64_t offs);
+#endif
+
 struct llama_mapped_reader {
     static constexpr size_t align = 4096;
 
