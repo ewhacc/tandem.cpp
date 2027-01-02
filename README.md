@@ -4,7 +4,7 @@ tandem.cpp is a fork of [llama.cpp](https://github.com/ggml-org/llama.cpp) that 
 than your RAM too. The most-used experts stay in VRAM, the CPU computes part of the rest, and what the RAM cannot hold is read from the
 SSD. It works with any MoE model llama.cpp supports, for one user at a time.
 
-Version **v0.8.0** (2026-12-29), based on llama.cpp `0a069810e` (2026-12-05). Changes: [CHANGELOG.md](CHANGELOG.md). It is an independent
+Version **v0.8.1** (2027-01-03: fixes only, same speed as v0.8.0), based on llama.cpp `0a069810e` (2026-12-05). Changes: [CHANGELOG.md](CHANGELOG.md). It is an independent
 project, not affiliated with ggml-org; llama.cpp's own README is [docs/llama.cpp-README.md](docs/llama.cpp-README.md).
 
 ## Quick start

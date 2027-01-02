@@ -3,7 +3,7 @@
 Each release's notes as they were written then; numbers are from that release's build and date. Current numbers are in the
 [README](README.md), older comparison tables in [docs/results.md](docs/results.md).
 
-## v0.8.1 (not released yet)
+## v0.8.1 (2027-01-03)
 
 Fixes only; speed and settings are those of v0.8.0.
 
