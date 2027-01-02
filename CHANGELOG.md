@@ -12,7 +12,7 @@ Fixes only; speed and settings are those of v0.8.0.
 - **Qwen4 without a GPU** crashed at the start with files that keep some matrices in 16 bits, such as Q4_K_M.
 - **A cache too small for one token's experts** could crash at the start when the RAM is filled with experts.
 - **Linux: the CPU threads follow the CPU limit of a container or service** (`docker --cpus`, systemd `CPUQuota=`). Before, there was one thread per core
-  whatever the limit. Qwen4 on an RTX 5070 Ti with 3 of 6 cores allowed: 41 -> 60 tok/s without drafts
+  whatever the limit. Qwen4 on an RTX 5070 Ti with 3 of 6 cores allowed: 41 -> 59 tok/s without drafts
   ([#15](https://github.com/ewhacc/tandem.cpp/issues/15)).
 - **Linux: SSD reads the kernel refuses for the graphics driver's memory** now go through ordinary memory. Before, they fell back to the mapped file without a
   message (the idea is from pumasight, [#15](https://github.com/ewhacc/tandem.cpp/issues/15)).
