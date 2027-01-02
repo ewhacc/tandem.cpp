@@ -9,12 +9,14 @@ Fixes only; speed and settings are those of v0.8.0.
 
 - **NVIDIA: a crash ("illegal memory access") at the start of a prompt** was possible while the expert cache lends VRAM to the prompt. Seen on a card on
   PCIe 4.0 x4 with a development build; v0.8.0 has the same code.
-- **Qwen4 with layers on the CPU** (`-ngl` below the layer count) crashed at the start.
+- **Qwen4 without a GPU** crashed at the start with files that keep some matrices in 16 bits, such as Q4_K_M.
 - **A cache too small for one token's experts** could crash at the start when the RAM is filled with experts.
-- **Linux: the CPU threads follow the CPU limit of a container or service** (`docker --cpus`, systemd `CPUQuota=`). Before, they started
-  one thread per core whatever the limit ([#15](https://github.com/ewhacc/tandem.cpp/issues/15)).
+- **Linux: the CPU threads follow the CPU limit of a container or service** (`docker --cpus`, systemd `CPUQuota=`). Before, there was one thread per core
+  whatever the limit. Qwen4 on an RTX 5070 Ti with 3 of 6 cores allowed: 41 -> 60 tok/s without drafts
+  ([#15](https://github.com/ewhacc/tandem.cpp/issues/15)).
 - **Linux: SSD reads the kernel refuses for the graphics driver's memory** now go through ordinary memory. Before, they fell back to the mapped file without a
   message (the idea is from pumasight, [#15](https://github.com/ewhacc/tandem.cpp/issues/15)).
+- A draft-head file given as the main model (`-m`) gets a clear message. It crashed before.
 - A crash no longer writes the pinned expert memory, often tens of GB, to a core dump.
 
 ## v0.8.0 (2026-12-29)

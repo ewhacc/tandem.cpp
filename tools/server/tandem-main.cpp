@@ -186,6 +186,7 @@ struct gguf_head {
     int64_t     nextn    = 0;      // <arch>.nextn_predict_layers: MTP layers
     int64_t     eagle3_target = 0; // eagle3.target_hidden_size
     bool        blk0     = false;  // has layer 0 (a full model, not a draft head)
+    bool        any_blk0 = false;  // any tensor of layer 0
     uint64_t    ple_bytes = 0;     // the n-gram / per-layer word table: an input tensor, never placed in VRAM
 };
 
@@ -231,6 +232,9 @@ static gguf_head read_head(const std::string & path, bool all_shards = false) {
             h.ple_bytes = gguf_get_tensor_size(g, kt);
         }
         h.blk0  = h.blk0  || gguf_find_tensor(g, "blk.0.attn_norm.weight") >= 0 || gguf_find_tensor(g, "blk.0.ffn_norm.weight") >= 0;
+        for (int64_t i = 0; i < gguf_get_n_tensors(g) && !h.any_blk0; ++i) {
+            h.any_blk0 = strncmp(gguf_get_tensor_name(g, i), "blk.0.", 6) == 0;
+        }
         gguf_free(g);
     }
     return h;
@@ -431,6 +435,10 @@ static tandem_plan make_plan(const tandem_args & a) {
     if (!h.ok || size <= 0) {
         p.note("(no defaults)", "could not read " + model);
         return p;
+    }
+    if (h.nextn > 0 && !h.any_blk0 && shards(model).size() == 1) {
+        fprintf(stderr, "tandem-server: %s is a draft head (MTP layer only), not a whole model: give the model with -m and this file with -md\n", model.c_str());
+        exit(1);
     }
     const bool is_moe = h.experts > 1;
 
